@@ -1,0 +1,16 @@
+{
+  "dependencies": {
+    "mineflayer": "^4.39.1",
+    "vec3": "^0.1.10",
+    "canvas": "^3.2.5",
+    "prismarine-viewer": "^1.33.0",
+    "mineflayer-pathfinder": "^2.4.5"
+  },
+  "name": "minecraft-ros2-prototype-agent",
+  "private": true,
+  "scripts": {
+    "check": "node --check agent.js",
+    "start": "node agent.js"
+  },
+  "version": "0.1.0"
+}
