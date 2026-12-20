@@ -247,6 +247,7 @@ async function gotoPos(x,y,z,range=1,timeoutMs=45000,token=null) {
       ]);
       clearInterval(watcher);
       throwIfCancelled(token);
+      if(bot.entity.position.distanceTo(goalPos)>range+1.5) throw new Error('goto no progress: dist '+bot.entity.position.distanceTo(goalPos).toFixed(1)+' > range '+range);
       return {position:bot.entity.position};
     } catch(e) {
       clearInterval(watcher);
@@ -1425,6 +1426,26 @@ function returnInProgress(){
   const cur=autopilot.tasks.find(t=>t.id===autopilot.currentTaskId&&t.status==='running');
   return !!(autopilot.emergency?.active||(cur&&isSafeTask(cur)&&(cur.priority>=90||cur.skillName==='sleep'))||(autopilot.goal?.type==='home'&&autopilot.emergency));
 }
+async function scaffoldSelfEscape(reason='return-stagnation'){
+  if(autopilot.scaffoldBusy||Date.now()-(autopilot.lastScaffoldAt||0)<30000) return false;
+  const item=bot.inventory.items().find(i=>['dirt','cobblestone','oak_planks','spruce_planks'].includes(i.name));
+  if(!item||!bot.entity?.position) return false;
+  autopilot.scaffoldBusy=true; autopilot.lastScaffoldAt=Date.now();
+  try{
+    const before=bot.entity.position.clone();
+    await bot.equip(item,'hand');
+    bot.setControlState('jump',true);
+    await new Promise(r=>setTimeout(r,380));
+    const bp=bot.entity.position.floored();
+    const ref=bot.blockAt(bp.offset(0,-1,0));
+    if(ref&&ref.boundingBox==='block') await bot.placeBlock(ref,new Vec3(0,1,0));
+    await new Promise(r=>setTimeout(r,350));
+    apEvent('scaffold-escape',reason+' placed '+item.name+' y '+before.y.toFixed(1)+'->'+bot.entity.position.y.toFixed(1));
+    autopilot.pathKey='';
+    return bot.entity.position.y>before.y+0.5;
+  }catch(e){ apEvent('scaffold-escape-failed',reason+' '+String(e.message||e)); return false; }
+  finally{ bot.setControlState('jump',false); clearControls(); autopilot.scaffoldBusy=false; }
+}
 function emergencyController(source='planning'){
   if(cfg.idleOnly||!bot.entity?.position||bot.health===undefined||bot.health<=0) return null;
   expirePausedAndDeferred();
@@ -1461,12 +1482,17 @@ function emergencyController(source='planning'){
   }
   if(action==='return-home'&&reasons.includes('return-stagnation')&&Date.now()-(autopilot.lastReturnDetourAt||0)>20000&&autopilot.home&&bot.entity?.position){
     const p=bot.entity.position;
+    if(bot.inventory.items().some(i=>['dirt','cobblestone','oak_planks','spruce_planks'].includes(i.name))){
+      autopilot.lastReturnDetourAt=Date.now();
+      scaffoldSelfEscape('return-stagnation').catch(()=>{});
+    } else {
     const chosen=chooseReturnDetour(autopilot.home);
     const side=chosen?Math.round(chosen.angle*100)/100:0;
     const dest=chosen?chosen.dest:clampHomeTarget({x:p.x-12,y:p.y,z:p.z-12},44);
     autopilot.exploreTarget=dest; autopilot.exploreUntil=Date.now()+20000; autopilot.lastReturnDetourAt=Date.now(); autopilot.pathKey='';
     autopilot.blacklist.push({x:Math.floor(p.x),z:Math.floor(p.z),until:Date.now()+180000,reason:'return-stagnation'});
     apEvent('return-detour',`stagnant return; detour ${Math.round(dest.x)},${Math.round(dest.z)} angle=${side} planLen=${chosen?.planLen??'?'}`);
+    }
   }
   if(!already||cancelled) apEvent('emergency-control',`reasons=${reasons.join(',')} action=${action} cancelled=${cancelled} hp=${st.hp} food=${st.food} homeDist=${st.homeDist===null?'?':st.homeDist.toFixed(1)}`);
   saveAutopilotState();
@@ -2614,7 +2640,8 @@ function curriculum(){
   }
   if(recoveryAllowed&&(bot.health<=10||bot.food<=8)){
     if(food>0) add('eat','recovery at home: eat first','hunger/health recovering');
-    else add('hunt_food','recovery at home: near-home food hunt only, no sprint, radius 24','food items >=1',{count:1,searchRadius:24,nearHomeOnly:true,recovery:true});
+    else if(bot.health>6&&bot.food>2) add('hunt_food','recovery at home: near-home food hunt only, no sprint, radius 24','food items >=1',{count:1,searchRadius:24,nearHomeOnly:true,recovery:true});
+    else add('go_home','critical hp/food and no food: do not hunt, wait at home for AI exception handling','at home, no new hunt');
   }
   const sheepRetry=retryInfo('hunt_sheep');
   const searchRadius=sheepRetry?.nextParams?.searchRadius||32;
@@ -3477,7 +3504,7 @@ bot.once('spawn', () => {
         firstPerson: true,
         viewDistance: cfg.viewerDistance,
       });
-      console.log(`viewer first-person http://<host>:${cfg.viewerPort}`); try{ require("prismarine-viewer").mineflayer(bot,{port:cfg.viewerPort+1,firstPerson:false,viewDistance:cfg.viewerDistance}); console.log(`viewer third-person http://<host>:${cfg.viewerPort+1}`);}catch(e){console.log("viewer third failed: "+e.message);}
+      console.log(`viewer first-person http://192.168.3.7:${cfg.viewerPort}`); try{ require("prismarine-viewer").mineflayer(bot,{port:cfg.viewerPort+1,firstPerson:false,viewDistance:cfg.viewerDistance}); console.log(`viewer third-person http://192.168.3.7:${cfg.viewerPort+1}`);}catch(e){console.log("viewer third failed: "+e.message);}
     } catch (e) {
       console.log(`viewer failed: ${e.message}`);
     }
