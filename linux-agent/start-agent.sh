@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -uo pipefail
 cd "$(dirname "$0")"
 set -a
 . ./agent.env
 set +a
-exec node agent.js
+while true; do
+  node agent.js
+  code=$?
+  if [ "$code" -eq 0 ]; then
+    exit 0
+  fi
+  echo "agent exited code=$code; restarting in 5s"
+  sleep 5
+done

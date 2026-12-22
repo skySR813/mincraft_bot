@@ -32,11 +32,42 @@ const cfg = {
   idleSleep: process.env.MC_IDLE_SLEEP === '1',
   idleSleepRetryMs: Math.max(30000, Number(process.env.MC_IDLE_SLEEP_RETRY_MS || 60000)),
   idleSleepRadius: Math.min(12, Math.max(4, Number(process.env.MC_IDLE_SLEEP_RADIUS || 8))),
+  chunkDig: process.env.MC_CHUNK_DIG === '1',
+  noScaffold: process.env.MC_NO_SCAFFOLD !== '0',
 };
+const SCAFFOLD_MATERIALS=new Set(['stone','dirt','grass_block','cobblestone','cobbled_deepslate','andesite','granite','diorite','tuff','deepslate','tuff_bricks','polished_tuff','polished_andesite','polished_granite','polished_diorite','polished_deepslate','deepslate_bricks','deepslate_tiles','waxed_oxidized_copper','waxed_oxidized_cut_copper','oak_planks','spruce_planks','birch_planks','jungle_planks','acacia_planks','dark_oak_planks','mangrove_planks','cherry_planks','oak_log','spruce_log','birch_log','jungle_log','acacia_log','dark_oak_log','mangrove_log','cherry_log','sand','gravel','netherrack','end_stone','obsidian']);
+function noScaffold(){ return cfg.noScaffold || fs.existsSync('no_scaffold.flag'); }
+// ===== Optimization metrics / failure classification =====
+// Session counters, flushed to opt_metrics.json every 30s.  Used to compare
+// before/after: replan rate, plan cache hit rate, skip reasons, recovery
+// success, chat response, perception generation time.
+const optMetrics={startedAt:new Date().toISOString(),counters:{},timings:{},failures:{}};
+function recordOpt(name,n=1){ optMetrics.counters[name]=(optMetrics.counters[name]||0)+n; }
+function recordOptTime(name,ms){ const t=optMetrics.timings[name]=optMetrics.timings[name]||{count:0,totalMs:0,maxMs:0}; t.count++; t.totalMs+=ms; t.maxMs=Math.max(t.maxMs,ms); t.avgMs=Math.round(t.totalMs/t.count*10)/10; }
+function classifyOptFailure(reason){
+  const r=String(reason||'').toLowerCase();
+  if(/unreachable|no-stand|existing-route|surface-descend|bridge/.test(r)) return 'unreachable';
+  if(/no-scaffold|recovery-incomplete|fall/.test(r)) return 'recovery';
+  if(/water|ladder|column/.test(r)) return 'vertical';
+  if(/hostile|threat|hp/.test(r)) return 'hostile';
+  if(/lava|hazard|protected|bedrock/.test(r)) return 'hazard';
+  if(/timeout|deadline/.test(r)) return 'timeout';
+  if(/cancel|stop/.test(r)) return 'cancelled';
+  if(/chat|ai_review|ambiguous/.test(r)) return 'chat';
+  return 'generic';
+}
+function recordOptFailure(reason){ const c=classifyOptFailure(reason); optMetrics.failures[c]=(optMetrics.failures[c]||0)+1; recordOpt('failure:'+c); }
+setInterval(()=>{ try{ fs.writeFileSync('opt_metrics.json',JSON.stringify(optMetrics,null,2)); }catch(_){} },30000);
+function placementAllowed(name,purpose=''){
+  if(!noScaffold()) return true;
+  if(cfg.chunkDig) return false;
+  if(!SCAFFOLD_MATERIALS.has(name)) return true;
+  return ['house','stairs','flatten','shelter-seal','doorway-seal'].includes(purpose);
+}
 
 const bot = mineflayer.createBot({
   host: cfg.host, port: cfg.port, username: cfg.username,
-  auth: cfg.auth, version: cfg.version, viewDistance: 'tiny',
+  auth: cfg.auth, version: cfg.version, viewDistance: process.env.MC_VIEW_DISTANCE || 'short',
 });
 
 bot.loadPlugin(pathfinder);
@@ -64,7 +95,10 @@ function cellCost(feet, head, below) {
 }
 
 // ===== Virtual LiDAR + costmap =====
-let lidarCache={at:0,points:[],summary:null};
+let lidarCache={at:0,points:[],summary:null,farAt:0,farSummary:null};
+let farPerceptionCache={at:0,baseX:0,baseY:0,baseZ:0,columns:null,names:null};
+let perceptionCache={at:0,data:null};
+let chunkDigRuntime=null;
 function classifyBlock(name){
   if(name.endsWith('_leaves')) return 'leaves';
   if(name.endsWith('_log')||name.endsWith('_wood')) return 'log';
@@ -105,7 +139,25 @@ function computeLidar(){
     leftLeafLog:leftClear,rightLeafLog:rightClear,clearerSide:leftClear<rightClear?'left':(rightClear<leftClear?'right':'either'),
     headLeaves,pointCount:points.length,
     counts:points.reduce((a,pt)=>(a[pt.kind]=(a[pt.kind]||0)+1,a),{})};
-  lidarCache={at:now,points,summary};
+  // Far tier: radius 32, step 2, refreshed at most every 5s.  Coarse counts
+  // only (no point list) so wide detection does not cost near-tier CPU.
+  let farSummary=lidarCache.farSummary, farAt=lidarCache.farAt||0;
+  if(now-farAt>=5000){
+    const counts={}; let scanned=0, unknown=0;
+    for(let dz=-32;dz<=32;dz+=2) for(let dx=-32;dx<=32;dx+=2){
+      const d2=dx*dx+dz*dz; if(d2>1024||d2<=256) continue;
+      scanned++;
+      for(let dy=-2;dy<=3;dy+=2){
+        const name=blockName(new Vec3(base.x+dx,base.y+dy,base.z+dz));
+        if(name==='unknown'){ unknown++; continue; }
+        const kind=classifyBlock(name); if(kind) counts[kind]=(counts[kind]||0)+1;
+      }
+    }
+    farSummary={radius:32,step:2,refreshMs:5000,scannedColumns:scanned,unknownSamples:unknown,counts};
+    farAt=now; recordOpt('lidarFarScan');
+  }
+  summary.far=farSummary;
+  lidarCache={at:now,points,summary,farAt,farSummary};
   return lidarCache;
 }
 
@@ -130,7 +182,7 @@ function observation() {
       position: { x: e.position.x, y: e.position.y, z: e.position.z },
       distance: e.position.distanceTo(p),
     }))
-    .filter(e => e.distance <= 48)
+    .filter(e => e.distance <= 64)
     .sort((a, b) => a.distance - b.distance);
   return {
     type: 'observation', timestamp: Date.now(),
@@ -148,6 +200,244 @@ function observation() {
   };
 }
 
+// ===== Perception snapshot for GUI =====
+// Compact, read-only view of what the bot currently recognises.  Block names
+// are dictionary-encoded and grid cells are tuples so the GUI can poll this
+// about once per second without receiving the much larger full observation.
+function perceptionSnapshot() {
+  const now = Date.now();
+  if (perceptionCache.data && now - perceptionCache.at < 1800) { recordOpt('perceptionCacheHit'); return perceptionCache.data; }
+  const percStartMs=Date.now(); recordOpt('perceptionGenerate');
+  const p = bot.entity?.position || new Vec3(0, 0, 0);
+  const base = p.floored();
+  const names = [];
+  const nameIndex = new Map();
+  const ni = name => {
+    const n = name || 'unknown';
+    if (!nameIndex.has(n)) { nameIndex.set(n, names.length); names.push(n); }
+    return nameIndex.get(n);
+  };
+  const kindOf = name => {
+    if (name === 'bubble_column') return 'water';
+    if (name === 'unknown') return 'unknown';
+    return classifyBlock(name) || 'air';
+  };
+
+  // Top-down 3D voxel/cost columns over the full observation radius.
+  const columns = [];
+  const hazardCounts = { water: 0, lava: 0, drop: 0, ceiling: 0, highCost: 0, unknown: 0, noStand: 0 };
+  const nearestHazards = {};
+  const noteHazard = (kind, x, y, z, extra = {}) => {
+    hazardCounts[kind] = (hazardCounts[kind] || 0) + 1;
+    const dist = Math.hypot(x + 0.5 - p.x, z + 0.5 - p.z);
+    if (!nearestHazards[kind] || dist < nearestHazards[kind].dist) {
+      nearestHazards[kind] = { x, y, z, dist: +dist.toFixed(1), ...extra };
+    }
+  };
+  const nearRadius=Math.min(cfg.radius,12);
+  for (let dz = -nearRadius; dz <= nearRadius; dz++) {
+    for (let dx = -nearRadius; dx <= nearRadius; dx++) {
+      const x = base.x + dx, z = base.z + dz;
+      const vc = voxelCell(x, z, base.y);
+      if (!vc) {
+        columns.push([dx, dz, null, 100, ni('air'), ni('air'), ni('air'), ni('air'), 0, 0]);
+        noteHazard('drop', x, base.y, z, { drop: null, reason: 'no standable floor in scanned range' });
+        noteHazard('noStand', x, base.y, z, {});
+        continue;
+      }
+      const heightDiff = vc.y - base.y;
+      columns.push([
+        dx, dz, heightDiff, vc.cost,
+        ni(vc.below), ni(vc.feet), ni(vc.head), ni(vc.above),
+        vc.ceiling ? 1 : 0, vc.standable ? 1 : 0,
+      ]);
+      if ([vc.below, vc.feet, vc.head].includes('water') || [vc.below, vc.feet, vc.head].includes('bubble_column')) noteHazard('water', x, vc.y, z, { block: vc.feet === 'water' || vc.feet === 'bubble_column' ? vc.feet : vc.below });
+      if ([vc.below, vc.feet, vc.head].includes('lava')) noteHazard('lava', x, vc.y, z, { block: 'lava' });
+      if (heightDiff <= -3) noteHazard('drop', x, vc.y, z, { drop: -heightDiff, below: vc.below });
+      if (vc.ceiling) noteHazard('ceiling', x, vc.y, z, { above: vc.above });
+      if (vc.cost >= 35) noteHazard('highCost', x, vc.y, z, { cost: vc.cost, feet: vc.feet, head: vc.head });
+      if ([vc.below, vc.feet, vc.head, vc.above].includes('unknown')) noteHazard('unknown', x, vc.y, z, {});
+    }
+  }
+
+  // Local 3D voxel grid for the cross-section and isometric views.
+  // Tuple: [dx, dy, dz, nameIndex, kind]. Air is omitted.
+  const localRadius = 6, localYMin = -4, localYMax = 5;
+  const blocks = [];
+  const localCounts = {};
+  for (let dz = -localRadius; dz <= localRadius; dz++) {
+    for (let dx = -localRadius; dx <= localRadius; dx++) {
+      for (let dy = localYMin; dy <= localYMax; dy++) {
+        const name = blockName(base.offset(dx, dy, dz));
+        const kind = kindOf(name);
+        if (kind === 'air') continue;
+        blocks.push([dx, dy, dz, ni(name), kind]);
+        localCounts[kind] = (localCounts[kind] || 0) + 1;
+        if (kind === 'unknown') hazardCounts.unknown++;
+      }
+    }
+  }
+
+  const yaw = bot.entity?.yaw || 0;
+  const fx = -Math.sin(yaw), fz = Math.cos(yaw); // forward
+  const rx = fz, rz = -fx; // right
+  const preyNames = new Set(['sheep','pig','cow','chicken','rabbit','goat']);
+  const entities = Object.values(bot.entities || {})
+    .filter(e => e && e.position && e !== bot.entity)
+    .map(e => {
+      const dx = e.position.x - p.x, dy = e.position.y - p.y, dz = e.position.z - p.z;
+      const distance = e.position.distanceTo(p);
+      const forward = dx * fx + dz * fz;
+      const right = dx * rx + dz * rz;
+      const name = e.name || e.username || 'unknown';
+      const category = e.username || e.type === 'player' ? 'player'
+        : (typeof HOSTILES !== 'undefined' && HOSTILES.has(name) ? 'hostile'
+        : preyNames.has(name) ? 'prey' : name === 'item' ? 'item' : 'other');
+      const direction = Math.abs(forward) >= Math.abs(right)
+        ? (forward >= 0 ? '前' : '後') : (right >= 0 ? '右' : '左');
+      return {
+        id: e.id, name, username: e.username || null, type: e.type || null, category,
+        health: e.health ?? null,
+        position: { x: +e.position.x.toFixed(2), y: +e.position.y.toFixed(2), z: +e.position.z.toFixed(2) },
+        distance: +distance.toFixed(1), heightDiff: +dy.toFixed(1),
+        forward: +forward.toFixed(1), right: +right.toFixed(1), direction,
+        threat: typeof isThreat === 'function' ? !!isThreat(e) : false,
+      };
+    })
+    .filter(e => e.distance <= 64)
+    .sort((a, b) => a.distance - b.distance)
+    .slice(0, 40);
+
+  const runningSkill = (autopilot.skills || []).filter(s => s.status === 'running').slice(-1)[0] || null;
+  const currentTask = (autopilot.tasks || []).find(t => t.id === autopilot.currentTaskId) || null;
+  let chunk = null;
+  try {
+    const st = chunkDigLoadState();
+    if (st && st.chunkX !== undefined) {
+      const cells = st.bounds
+        ? openPitCells(st.bounds.xMin, st.bounds.xMax, st.bounds.zMin, st.bounds.zMax, st.yTop, st.yBottom)
+        : chunkDigCells(st.chunkX, st.chunkZ, st.yTop, st.yBottom);
+      const idx = Math.min(st.nextIndex || 0, cells.length);
+      const derivedTarget = idx < cells.length ? cells[idx] : null;
+      const target = chunkDigRuntime?.target || derivedTarget;
+      chunk = {
+        chunkX: st.chunkX, chunkZ: st.chunkZ, bounds: st.bounds || null,
+        yTop: st.yTop, yBottom: st.yBottom,
+        nextIndex: st.nextIndex || 0, total: cells.length,
+        dug: st.dug || 0, skipped: st.skipped || 0, complete: !!st.complete,
+        progress: cells.length ? idx / cells.length : 1,
+        target: target ? { ...target, block: chunkDigRuntime?.block || blockName(new Vec3(target.x, target.y, target.z)) } : null,
+        nextTarget: idx + 1 < cells.length ? cells[idx + 1] : null,
+        phase: chunkDigRuntime?.phase || null,
+        runtimeUpdatedAt: chunkDigRuntime?.updatedAt || null,
+        stateUpdatedAt: st.updatedAt || null,
+      };
+    }
+  } catch (e) {
+    chunk = { error: String(e.message || e) };
+  }
+
+  // Far tier map: radius 32 step 2, cached 5s (or until bot moves 8+ blocks).
+  // Tuple: [dx,dz,heightDiff,cost,belowNameIdx] using farNames dictionary.
+  let farColumns, farNames;
+  if (farPerceptionCache.columns && now - farPerceptionCache.at < 5000 &&
+      Math.hypot(base.x-farPerceptionCache.baseX, base.z-farPerceptionCache.baseZ) < 8 &&
+      Math.abs(base.y-farPerceptionCache.baseY) < 8) {
+    // Rebase cached offsets to current position.
+    const ox=farPerceptionCache.baseX-base.x, oz=farPerceptionCache.baseZ-base.z, oy=farPerceptionCache.baseY-base.y;
+    farNames=farPerceptionCache.names;
+    farColumns=farPerceptionCache.columns.map(c=>[c[0]+ox,c[1]+oz,c[2]===null?null:c[2]+oy,c[3],c[4]]);
+    recordOpt('perceptionFarCacheHit');
+  } else {
+    farNames=[]; const farIdx=new Map();
+    const fni=n=>{ const v=n||'unknown'; if(!farIdx.has(v)){ farIdx.set(v,farNames.length); farNames.push(v);} return farIdx.get(v); };
+    farColumns=[];
+    for (let dz=-32; dz<=32; dz+=2) for (let dx=-32; dx<=32; dx+=2) {
+      const d2=dx*dx+dz*dz; if (d2>1024 || d2<=256) continue;
+      const vc=voxelCell(base.x+dx, base.z+dz, base.y);
+      if (!vc) farColumns.push([dx,dz,null,100,fni('unknown')]);
+      else farColumns.push([dx,dz,vc.y-base.y,vc.cost,fni(vc.feet==='air'||vc.feet==='cave_air'?vc.below:vc.feet)]);
+    }
+    farPerceptionCache={at:now,baseX:base.x,baseY:base.y,baseZ:base.z,columns:farColumns,names:farNames};
+    recordOpt('perceptionFarGenerate');
+  }
+  const plan = autopilot.plan ? {
+    target: autopilot.plan.target || null,
+    waypoints: autopilot.plan.waypoints || [],
+    rawLength: autopilot.plan.rawLength ?? null,
+    length: autopilot.plan.length ?? (autopilot.plan.waypoints || []).length,
+    avoidedHighCost: autopilot.plan.avoidedHighCost ?? null,
+    waypointCostSum: (autopilot.plan.waypoints || []).reduce((a, w) => a + (w.cost || 0), 0),
+    at: autopilot.plan.at || null,
+  } : null;
+  const lidar = computeLidar();
+  const below = blockName(base.offset(0, -1, 0));
+  const feet = blockName(base);
+  const head = blockName(base.offset(0, 1, 0));
+  const above = blockName(base.offset(0, 2, 0));
+  const data = {
+    type: 'perception',
+    generatedAt: now,
+    position: { x: p.x, y: p.y, z: p.z },
+    blockPosition: { x: base.x, y: base.y, z: base.z },
+    velocity: bot.entity?.velocity ? { x: bot.entity.velocity.x, y: bot.entity.velocity.y, z: bot.entity.velocity.z } : null,
+    yaw, pitch: bot.entity?.pitch ?? null,
+    facing: { x: fx, z: fz },
+    dimension: bot.game?.dimension ?? null,
+    health: bot.health ?? null, food: bot.food ?? null, oxygen: bot.oxygenLevel ?? null,
+    timeOfDay: bot.time?.timeOfDay ?? null,
+    onGround: !!bot.entity?.onGround,
+    body: { below, feet, head, above, inWater: ['water','bubble_column'].includes(feet) || ['water','bubble_column'].includes(head) },
+    radii: {
+      map: Math.min(cfg.radius,12),
+      mapY: [-12, 3],
+      farMap: 32,
+      farStep: 2,
+      farRefreshMs: 5000,
+      lidar: 16,
+      lidarY: [-2, 3],
+      lidarFar: 32,
+      localGrid: localRadius,
+      localY: [localYMin, localYMax],
+      entities: 64,
+      plan: 16,
+    },
+    names,
+    columns,
+    farNames,
+    farColumns,
+    blocks,
+    localCounts,
+    entities,
+    hazards: { counts: hazardCounts, nearest: nearestHazards },
+    lidar: { at: lidar.at || null, summary: lidar.summary || null },
+    goal: {
+      status: autopilot.status || null,
+      goal: autopilot.goal || null,
+      currentTask: currentTask ? { id: currentTask.id, type: currentTask.type, status: currentTask.status, skillName: currentTask.skillName || null } : null,
+      runningSkill: runningSkill ? {
+        id: runningSkill.id, name: runningSkill.name, status: runningSkill.status,
+        progress: runningSkill.progress || 0, detail: runningSkill.detail || null,
+        params: runningSkill.params || {},
+      } : null,
+      steerTarget: autopilot.steerTarget || null,
+      exploreTarget: autopilot.exploreTarget || null,
+      lastAction: autopilot.lastAction || null,
+      lastActionAt: autopilot.lastActionAt || null,
+      replanCount: autopilot.replanCount || 0,
+      emergency: autopilot.emergency || null,
+    },
+    plan,
+    chunk,
+    danger: typeof dangerInfo === 'function' ? dangerInfo() : null,
+  };
+  data.generateMs=Date.now()-percStartMs;
+  recordOptTime('perceptionMs',data.generateMs);
+  perceptionCache = { at: now, data };
+  return data;
+}
+
+function withTimeout(promise,ms,label){ return Promise.race([promise,new Promise((_,rej)=>setTimeout(()=>rej(new Error(label+' timeout')),ms))]); }
 function throwIfCancelled(token){
   if(token&&token.cancelled) throw new Error('cancelled: '+(token.reason||'execution cancelled'));
 }
@@ -176,8 +466,52 @@ async function equipToolFor(block){
   if(bot.heldItem && bot.heldItem.name===tools[0].name) return tools[0].name;
   try{ await bot.equip(tools[0],'hand'); return tools[0].name; }catch(e){ console.log('equipToolFor fail',tools[0].name,String(e.message||e)); return null; }
 }
+async function safeDig(block,token=null){
+  throwIfCancelled(token);
+  try{
+    await withTimeout(bot.dig(block),15000,'dig');
+    return;
+  }catch(e){
+    if(!/enchantments( is not iterable|\.concat is not a function)/i.test(String(e.message||e))) throw e;
+  }
+  // ViaProxy/newer server item components can make Mineflayer digTime fail
+  // on enchanted tools. Fall back to explicit block_dig packets.
+  const pos=block.position.clone();
+  const name=block.name;
+  let waitMs=700;
+  if(/(dirt|gravel|sand|grass|podzol|mycelium|snow|clay)/.test(name)) waitMs=250;
+  else if(/deepslate|obsidian/.test(name)) waitMs=1200;
+  else if(/ore|stone|andesite|diorite|granite|tuff|calcite/.test(name)) waitMs=550;
+  for(let attempt=0;attempt<4;attempt++){
+    throwIfCancelled(token);
+    const cur=bot.blockAt(pos);
+    if(!cur||['air','cave_air'].includes(cur.name)) return;
+    await bot.lookAt(pos.offset(0.5,0.5,0.5),true).catch(()=>{});
+    bot._client.write('block_dig',{status:0,location:pos,face:1});
+    const started=Date.now();
+    while(Date.now()-started<waitMs){
+      throwIfCancelled(token);
+      try{ bot.swingArm('right'); }catch(_){}
+      await new Promise(r=>setTimeout(r,180));
+      const b=bot.blockAt(pos);
+      if(!b||['air','cave_air'].includes(b.name)) return;
+    }
+    bot._client.write('block_dig',{status:2,location:pos,face:1});
+    for(let i=0;i<10;i++){
+      await new Promise(r=>setTimeout(r,150));
+      const b=bot.blockAt(pos);
+      if(!b||['air','cave_air'].includes(b.name)) return;
+    }
+    waitMs*=1.6;
+  }
+  throw new Error('manual dig did not break '+name+' at '+pos.x+','+pos.y+','+pos.z);
+}
 const PROTECTED_BLOCKS=new Set(['chest','trapped_chest','ender_chest','barrel','bedrock','crafting_table','furnace','blast_furnace','smoker']);
 function isProtectedBlock(block) {
+  if(block?.position && typeof autopilot!=='undefined' && autopilot.home){
+    const q=block.position,h=autopilot.home;
+    if(q.x>=h.x-3&&q.x<=h.x+1&&q.z>=h.z&&q.z<=h.z+8&&q.y>=h.y-4&&q.y<=h.y+3) return true;
+  }
   return !block || PROTECTED_BLOCKS.has(block.name) || block.name.endsWith('_planks') || block.name.endsWith('_bed') || block.name.endsWith('_door') || block.name.endsWith('shulker_box');
 }
 // 頭が突っかかって動けないとき: 上を見て、頭上(y+2)と周囲の葉(y+1)を壊す
@@ -202,7 +536,8 @@ async function clearHeadObstacles(reason='stuck',token=null) {
     throwIfCancelled(token);
     try {
       console.log('clearHead',reason,'dig',block.name,block.position);
-      await equipToolFor(block);
+      if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'digging',updatedAt:Date.now()});
+    await equipToolFor(block);
       await bot.lookAt(block.position.offset(0.5,0.5,0.5),true);
       await Promise.race([bot.dig(block),new Promise((_,rej)=>setTimeout(()=>rej(new Error('dig timeout')),10000))]);
       dug.push({name:block.name,x:block.position.x,y:block.position.y,z:block.position.z});
@@ -213,27 +548,25 @@ async function clearHeadObstacles(reason='stuck',token=null) {
 }
 async function gotoPos(x,y,z,range=1,timeoutMs=45000,token=null) {
   throwIfCancelled(token);
-  const movements=new Movements(bot);
-  movements.canDig=false; movements.allowParkour=false; movements.allowSprinting=!cfg.idleOnly;
-  movements.maxDropDown=3; movements.digCost=1000; movements.placeCost=cfg.idleOnly?1000:1;
-  movements.liquidCost=50; movements.entityCost=10; movements.canOpenDoors=!cfg.idleOnly;
-  for(const n of ['lava','fire','cobweb','sweet_berry_bush']) if(bot.registry.blocksByName[n]) movements.blocksToAvoid.add(bot.registry.blocksByName[n].id);
-  for(const b of Object.values(bot.registry.blocksByName)) if(b.name.endsWith('_leaves')||b.name.endsWith('_log')) movements.blocksCantBreak.add(b.id);
-  if(typeof autopilot!=='undefined' && autopilot.blacklist) movements.exclusionAreasStep.push((block)=>{ if(!block?.position) return 0; if(autopilot.blacklist.some(c=>Date.now()<c.until&&Math.abs(block.position.x-c.x)<=1&&Math.abs(block.position.z-c.z)<=1)) return 100; const dz=(autopilot.memory.dangerZones||[]).find(d=>Math.hypot(block.position.x-d.x,block.position.z-d.z)<=3); return dz?Math.min(35,10*(dz.count||1)):0; });
-  movements.scaffoldingBlocks=cfg.idleOnly?[]:['dirt','cobblestone','spruce_planks','oak_planks'].map(n=>bot.registry.blocksByName[n]?.id).filter(x=>x!==undefined);
+  const movements=getMovements();
+  movements.allowSprinting=!cfg.idleOnly&&bot.food>6;
+  movements.maxDropDown=cfg.chunkDig?1:3;
+  movements.canOpenDoors=!cfg.idleOnly;
   bot.pathfinder.setMovements(movements);
   const goalPos=new Vec3(x,y,z);
+  const startY=bot.entity.position.y;
   const deadline=Date.now()+timeoutMs;
   let lastError=null;
   for(let attempt=0;attempt<4;attempt++) {
     const remain=deadline-Date.now();
     if(remain<=0) break;
-    let stuck=false;
+    let stuck=false, fell=false;
     let lastPos=bot.entity.position.clone();
     let lastMoveAt=Date.now();
     const watcher=setInterval(()=>{
       if(token&&token.cancelled){ try{bot.pathfinder.stop();}catch(_){} return; }
       const p=bot.entity.position;
+      if(cfg.chunkDig&&y>=startY-2&&p.y<Math.min(startY,y)-3.5){ fell=true; try{bot.pathfinder.stop();}catch(_){} return; }
       if(Math.hypot(p.x-lastPos.x,p.z-lastPos.z)>0.35) { lastPos=p.clone(); lastMoveAt=Date.now(); return; }
       if(Date.now()-lastMoveAt>4000 && p.distanceTo(goalPos)>range+0.5) {
         stuck=true;
@@ -247,6 +580,7 @@ async function gotoPos(x,y,z,range=1,timeoutMs=45000,token=null) {
       ]);
       clearInterval(watcher);
       throwIfCancelled(token);
+      if(fell) throw new Error("goto fall guard: y "+bot.entity.position.y.toFixed(1)+" goalY "+y);
       if(bot.entity.position.distanceTo(goalPos)>range+1.5) throw new Error('goto no progress: dist '+bot.entity.position.distanceTo(goalPos).toFixed(1)+' > range '+range);
       return {position:bot.entity.position};
     } catch(e) {
@@ -265,76 +599,251 @@ async function gotoPos(x,y,z,range=1,timeoutMs=45000,token=null) {
 async function pickupNearby(token=null) {
   for(let n=0;n<8;n++) {
     throwIfCancelled(token);
-    const e=Object.values(bot.entities).filter(e=>e&&e.position&&e.name==='item'&&e.position.distanceTo(bot.entity.position)<20).sort((a,b)=>a.position.distanceTo(bot.entity.position)-b.position.distanceTo(bot.entity.position))[0];
+    const hostiles=Object.values(bot.entities).filter(e=>e&&e.position&&typeof HOSTILES!=='undefined'&&HOSTILES.has(e.name));
+    const e=Object.values(bot.entities).filter(e=>e&&e.position&&e.name==='item'&&e.position.distanceTo(bot.entity.position)<(cfg.chunkDig?3.5:7)&&Math.abs(e.position.y-bot.entity.position.y)<=(cfg.chunkDig?1:2.5)&&(!autopilot.home||e.position.y>=autopilot.home.y-4)&&!hostiles.some(h=>h.position.distanceTo(e.position)<10||h.position.distanceTo(bot.entity.position)<8)).sort((a,b)=>a.position.distanceTo(bot.entity.position)-b.position.distanceTo(bot.entity.position))[0];
     if(!e) break;
     try{await gotoPos(e.position.x,e.position.y,e.position.z,0,12000,token);}catch(e){throwIfCancelled(token);break;}
     await new Promise(r=>setTimeout(r,250));
   }
 }
-async function ensureTable(token=null) {
+function tableDistance(table){
+  if(!table||!bot.entity?.position) return 999;
+  return bot.entity.position.distanceTo(table.position.offset(0.5,0.5,0.5));
+}
+async function moveAdjacentToBlock(pos,token){
+  const spots=[];
+  for(const dy of [0,-1,1]) for(const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1],[2,0],[-2,0],[0,2],[0,-2]]){
+    const feet=pos.offset(dx,dy,dz);
+    const floor=bot.blockAt(feet.offset(0,-1,0));
+    if(!['air','cave_air','short_grass','fern','large_fern','snow'].includes(blockName(feet))) continue;
+    if(!['air','cave_air','short_grass','fern','large_fern','snow'].includes(blockName(feet.offset(0,1,0)))) continue;
+    if(!floor||floor.boundingBox!=='block'||floor.name.endsWith('_leaves')) continue;
+    spots.push({x:feet.x+0.5,y:feet.y,z:feet.z+0.5,dist:bot.entity.position.distanceTo(feet.offset(0.5,0,0.5))});
+  }
+  spots.sort((a,b)=>a.dist-b.dist);
+  let last=null;
+  for(const spot of spots.slice(0,3)){
+    throwIfCancelled(token);
+    try{
+      await gotoPos(spot.x,spot.y,spot.z,0.7,spot.dist>8?20000:6000,token);
+      if(bot.entity.position.distanceTo(pos.offset(0.5,0.5,0.5))<=3.2) return true;
+    }catch(e){ throwIfCancelled(token); last=e; }
+  }
+  if(last) console.log('move adjacent fail',pos,String(last.message||last));
+  return bot.entity.position.distanceTo(pos.offset(0.5,0.5,0.5))<=3.2;
+}
+async function ensureTable(token){
   throwIfCancelled(token);
-  let table=bot.findBlock({matching:b=>b.name==='crafting_table',maxDistance:8});
-  if(table) return table;
+  const plan=housePlan();
+  const tables=bot.findBlocks({matching:b=>b.name==='crafting_table',maxDistance:16,count:12})
+    .map(pos=>bot.blockAt(pos)).filter(Boolean)
+    .sort((a,b)=>{
+      const score=t=>{
+        const inside=plan&&t.position.x>plan.minX&&t.position.x<plan.maxX&&t.position.z>plan.minZ&&t.position.z<plan.maxZ&&t.position.y===plan.floorY+1;
+        return (inside?0:100)+(bot.canSeeBlock(t)?0:20)+tableDistance(t);
+      };
+      return score(a)-score(b);
+    });
+  let table=null;
+  const tableCandidates=houseStatus().complete?tables.filter(t=>plan&&t.position.x>plan.minX&&t.position.x<plan.maxX&&t.position.z>plan.minZ&&t.position.z<plan.maxZ&&t.position.y===plan.floorY+1):tables;
+  for(const candidate of tableCandidates.slice(0,3)){
+    throwIfCancelled(token);
+    if(tableDistance(candidate)<=3.2&&bot.canSeeBlock(candidate)) return candidate;
+    if(tableDistance(candidate)<=20&&await moveAdjacentToBlock(candidate.position,token)&&tableDistance(candidate)<=3.2&&bot.canSeeBlock(candidate)) return candidate;
+    console.log('crafting table unreachable dist',tableDistance(candidate).toFixed(2),'table',candidate.position,'pos',bot.entity.position);
+  }
   if(itemCount('crafting_table')===0) {
     const planks=bot.inventory.items().find(i=>i.name.endsWith('_planks'));
     if(!planks || itemCount(planks.name)<4) throw new Error('need 4 planks for table');
-    await craftItem('crafting_table',1,null,token);
+    await craftItemInternal('crafting_table',1,null,token);
   }
   const base=bot.entity.position.floored();
-  for(const [dx,dy,dz] of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[1,1,0],[-1,1,0],[0,1,1],[0,1,-1],[2,0,0],[-2,0,0]]) {
-    const pos=base.offset(dx,dy,dz);
+  const spots=[];
+  if(plan&&isInsideHouse()){
+    for(let x=plan.minX+1;x<plan.maxX;x++) for(let z=plan.minZ+1;z<plan.maxZ;z++) spots.push(new Vec3(x,plan.floorY+1,z));
+  }
+  for(const [dx,dy,dz] of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[1,0,1],[-1,0,-1],[2,0,0],[-2,0,0],[0,0,2],[0,0,-2]]) spots.push(base.offset(dx,dy,dz));
+  for(const pos of spots) {
     if(['air','cave_air','short_grass','fern','large_fern','snow'].includes(blockName(pos))) {
       throwIfCancelled(token); await placeItemAt('crafting_table',pos.x,pos.y,pos.z);
-      return bot.blockAt(pos);
+      table=bot.blockAt(pos);
+      if(table&&table.name==='crafting_table'&&tableDistance(table)<=3.2) return table;
     }
   }
-  throw new Error('no place for crafting table');
+  throw new Error('no reachable place for crafting table');
 }
-async function craftItem(name,count=1,table=undefined,token=null) {
+
+async function craftWithTableManual(recipe,table,token){
+  throwIfCancelled(token);
+  // Hotbar ingredient stacks have repeatedly desynced in the crafting window.
+  // Move recipe ingredients into the main inventory first.
+  const ingredientIds=new Set((recipe.delta||[]).filter(x=>x.count<0).map(x=>x.id));
+  for(const item of [...bot.inventory.items()].filter(i=>ingredientIds.has(i.type)&&i.slot>=36)){
+    const empty=[...Array(27).keys()].map(i=>i+9).find(slot=>!bot.inventory.slots[slot]);
+    if(empty===undefined) break;
+    try{ await bot.moveSlotItem(item.slot,empty); await new Promise(r=>setTimeout(r,250)); }
+    catch(e){ console.log('craft ingredient relocate fail',item.name,item.slot,'->',empty,String(e.message||e)); }
+  }
+  if(bot.currentWindow){ try{await bot.closeWindow(bot.currentWindow);}catch(_){} await new Promise(r=>setTimeout(r,500)); }
+  clearControls(); try{bot.pathfinder.stop();}catch(_){}
+  let window;
+  if(table){ await bot.lookAt(table.position.offset(0.5,0.5,0.5),true); window=await withTimeout(bot.openBlock(table),8000,'open crafting table'); }
+  else window=bot.inventory;
+  try{
+    await new Promise(r=>setTimeout(r,500));
+    if(bot._syncWindow) await bot._syncWindow(window).catch(()=>{});
+    console.log('craft manual window',window.type,'slots',window.slots.map((i,idx)=>i?`${idx}:${i.name}x${i.count}`:null).filter(Boolean).join(' '));
+    const placements=[];
+    if(recipe.inShape){
+      for(let y=0;y<recipe.inShape.length;y++) for(let x=0;x<recipe.inShape[y].length;x++){
+        const ingredient=recipe.inShape[y][x];
+        if(ingredient&&ingredient.id!==-1) placements.push({ingredient,slot:table?1+x+3*y:1+x+2*y});
+      }
+    } else {
+      let slot=1;
+      for(const ingredient of (recipe.ingredients||[])){
+        const n=Math.abs(ingredient.count||1);
+        for(let i=0;i<n;i++) placements.push({ingredient,slot:slot++});
+      }
+    }
+    for(const {ingredient,slot} of placements){
+      throwIfCancelled(token);
+      if(!window.selectedItem||window.selectedItem.type!==ingredient.id){
+        const source=window.findInventoryItem(ingredient.id,ingredient.metadata);
+        if(!source) throw new Error('missing ingredient in crafting window id='+ingredient.id);
+        await bot.clickWindow(source.slot,0,0);
+        await new Promise(r=>setTimeout(r,200));
+      }
+      await bot.clickWindow(slot,1,0);
+      await new Promise(r=>setTimeout(r,200));
+    }
+    if(window.selectedItem){
+      const back=window.findInventoryItem(window.selectedItem.type,window.selectedItem.metadata);
+      const emptySlot=window.slots.findIndex((item,idx)=>idx>=window.inventoryStart&&idx<window.inventoryEnd&&!item);
+      await bot.clickWindow(back?back.slot:emptySlot,0,0);
+      await new Promise(r=>setTimeout(r,300));
+    }
+    if(bot._syncWindow) await bot._syncWindow(window).catch(()=>{});
+    console.log('craft manual grid',window.slots.slice(0,10).map((i,idx)=>i?`${idx}:${i.name}x${i.count}`:null).filter(Boolean).join(' '));
+    if(!window.slots[0]) throw new Error('crafting result slot empty');
+    const resultName=window.slots[0].name;
+    await bot.clickWindow(0,0,1); // shift-click result into inventory
+    await new Promise(r=>setTimeout(r,700));
+    if(bot._syncWindow) await bot._syncWindow(window).catch(()=>{});
+    // Shift-click can be rejected by a stale window while ingredients are consumed.
+    // Retrieve the result explicitly before closing instead of losing/desyncing it.
+    if(window.slots[0]?.name===resultName&&!window.selectedItem){
+      console.log('craft result still in slot after shift-click; retrieving manually',resultName);
+      await bot.clickWindow(0,0,0);
+      await new Promise(r=>setTimeout(r,300));
+    }
+    if(window.selectedItem){
+      const emptySlot=window.slots.findIndex((item,idx)=>idx>=window.inventoryStart&&idx<window.inventoryEnd&&!item);
+      const sameSlot=window.findInventoryItem(window.selectedItem.type,window.selectedItem.metadata)?.slot;
+      const dest=emptySlot>=0?emptySlot:sameSlot;
+      if(dest!==undefined&&dest>=0){ await bot.clickWindow(dest,0,0); await new Promise(r=>setTimeout(r,400)); }
+    }
+    if(bot._syncWindow) await bot._syncWindow(window).catch(()=>{});
+  } finally {
+    if(table){ try{ await bot.closeWindow(window); }catch(_){} }
+    await new Promise(r=>setTimeout(r,400));
+  }
+}
+let craftQueue=Promise.resolve();
+function craftItem(name,count=1,table=undefined,token){
+  const run=()=>craftItemInternal(name,count,table,token);
+  const result=craftQueue.then(run,run);
+  craftQueue=result.catch(()=>{});
+  return result;
+}
+async function craftItemInternal(name,count=1,table=undefined,token){
   throwIfCancelled(token);
   const item=bot.registry.itemsByName[name]; if(!item) throw new Error('unknown item '+name);
+  const allRecipes=bot.recipesAll(item.id,null,true).filter(r=>r.result&&r.result.id===item.id);
+  const requiresTable=allRecipes.length>0&&allRecipes.every(r=>r.requiresTable);
   if(table===undefined && name!=='crafting_table') {
-    // 2x2で作れる物（板材・棒・松明等）は作業台なしで作る
-    const noTable=bot.recipesFor(item.id,null,1,null).filter(r=>r.result && r.result.id===item.id);
-    table = noTable.length ? null : await ensureTable(token);
+    try{ table=await ensureTable(token); }
+    catch(e){ throwIfCancelled(token); if(requiresTable) throw e; table=null; }
+  }
+  if(table&&tableDistance(table)>3.2){
+    if(!(await moveAdjacentToBlock(table.position,token))) throw new Error(`crafting table too far dist=${tableDistance(table).toFixed(2)}`);
   }
   let recipes=bot.recipesFor(item.id,null,1,table||null).filter(r=>r.result && r.result.id===item.id);
   if(!recipes.length) throw new Error('no recipe/materials for '+name);
-  console.log('craft',name,'table',table?.position,'recipes',recipes.length,'before',itemCount(name));
+  const recipeNames=r=>(r.delta||[]).map(x=>`${bot.registry.items[x.id]?.name||x.id}:${x.count}`).join(',');
+  console.log('craft',name,'table',table?.position,'tableDist',table?tableDistance(table).toFixed(2):null,'recipes',recipes.length,'recipe',recipeNames(recipes[0]),'before',itemCount(name),'pos',bot.entity.position);
   for(let i=0;i<count;i++) {
+    const startCount=itemCount(name);
     for(let attempt=0;attempt<3;attempt++) {
       throwIfCancelled(token);
-      const before=itemCount(name);
-      if(table) await bot.lookAt(table.position.offset(0.5,0.5,0.5),true);
-      await bot.craft(recipes[0],1,table||null);
-      throwIfCancelled(token);
-      await new Promise(r=>setTimeout(r,800));
-      console.log('crafted',name,itemCount(name),'attempt',attempt);
-      if(itemCount(name)>before) break;
+      if(bot.currentWindow){ try{ await bot.closeWindow(bot.currentWindow); }catch(_){} await new Promise(r=>setTimeout(r,400)); }
+      try{ bot.pathfinder.stop(); }catch(_){}
+      clearControls();
+      if(table&&tableDistance(table)>3.2) await moveAdjacentToBlock(table.position,token);
       recipes=bot.recipesFor(item.id,null,1,table||null).filter(r=>r.result && r.result.id===item.id);
-      if(!recipes.length) break;
+      if(!recipes.length) throw new Error('no recipe/materials for '+name);
+      const before=itemCount(name);
+      const ingredientBefore=(recipes[0].delta||[]).filter(x=>x.count<0).reduce((a,x)=>a+bot.inventory.items().filter(i=>i.type===x.id).reduce((n,i)=>n+i.count,0),0);
+      if(table) await bot.lookAt(table.position.offset(0.5,0.5,0.5),true);
+      await new Promise(r=>setTimeout(r,250));
+      await Promise.race([craftWithTableManual(recipes[0],table,token),new Promise((_,rej)=>setTimeout(()=>rej(new Error('craft timeout')),15000))]);
+      throwIfCancelled(token);
+      await new Promise(r=>setTimeout(r,1500));
+      const ingredientAfter=(recipes[0].delta||[]).filter(x=>x.count<0).reduce((a,x)=>a+bot.inventory.items().filter(i=>i.type===x.id).reduce((n,i)=>n+i.count,0),0);
+      console.log('crafted',name,itemCount(name),'attempt',attempt,'ingredients',ingredientBefore,'->',ingredientAfter,'tableDist',table?tableDistance(table).toFixed(2):null,'window',bot.currentWindow?.type||null);
+      if(itemCount(name)>before) break;
+      if(ingredientAfter<ingredientBefore){
+        await pickupNearby(token).catch(e=>{throwIfCancelled(token);});
+        for(let w=0;itemCount(name)<=before&&w<10;w++) await new Promise(r=>setTimeout(r,500));
+        if(itemCount(name)>before) break;
+        throw new Error('craft consumed materials but produced no '+name);
+      }
+      // No consumption means the table window/clicks were rejected (usually reach or stale window).
+      if(bot.currentWindow){ try{ await bot.closeWindow(bot.currentWindow); }catch(_){} }
+      await new Promise(r=>setTimeout(r,500));
+      if(table) table=await ensureTable(token);
     }
+    if(itemCount(name)<=startCount) throw new Error('craft produced no '+name+' (no material consumption; table/window sync)');
   }
   return {item:name,count:itemCount(name),inventory:invSummary()};
 }
-async function placeItemAt(name,x,y,z) {
+async function placeItemAt(name,x,y,z,purpose='') {
+  if(!placementAllowed(name,purpose)) throw new Error('no-scaffold: placement forbidden for '+name+(purpose?' purpose='+purpose:''));
   const pos=new Vec3(x,y,z); const existing=bot.blockAt(pos);
   if(existing && !['air','cave_air','water','short_grass','grass','fern','large_fern','snow','pink_petals'].includes(existing.name)) {
-    if(existing.name===name) return {ok:true,already:true};
+    if(existing.name===name||(name.endsWith('_door')&&existing.name.endsWith('_door'))) return {ok:true,already:true};
     throw new Error('occupied by '+existing.name);
   }
-  const item=bot.inventory.items().find(i=>i.name===name); if(!item) throw new Error('missing '+name);
-  await bot.equip(item,'hand');
-  const dirs=[[0,1,0],[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,-1,0]];
-  for(const d of dirs) {
-    const ref=bot.blockAt(pos.offset(-d[0],-d[1],-d[2]));
-    if(ref && ref.boundingBox==='block') {
-      await bot.lookAt(pos.offset(0.5,0.5,0.5),true);
-      await bot.placeBlock(ref,new Vec3(d[0],d[1],d[2]));
-      return {ok:true,block:blockName(pos)};
+  if(bot.currentWindow){ try{ await bot.closeWindow(bot.currentWindow); }catch(_){} await new Promise(r=>setTimeout(r,250)); }
+  const equip=async()=>{
+    for(let attempt=0;attempt<5&&bot.heldItem?.name!==name;attempt++){
+      const item=bot.inventory.items().find(i=>i.name===name); if(!item) throw new Error('missing '+name);
+      try{
+        if(item.slot>=36&&item.slot<=44) bot.setQuickBarSlot(item.slot-36);
+        else await bot.equip(item,'hand');
+      }catch(e){ console.log('place equip retry',name,attempt,String(e.message||e)); }
+      await new Promise(r=>setTimeout(r,400));
     }
+    if(bot.heldItem?.name!==name) throw new Error('must be holding '+name+', held '+(bot.heldItem?.name||'none'));
+  };
+  await equip();
+  const dirs=[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]];
+  const refs=dirs.map(d=>({d,ref:bot.blockAt(pos.offset(-d[0],-d[1],-d[2]))}))
+    .filter(x=>x.ref&&x.ref.boundingBox==='block')
+    .sort((a,b)=>bot.entity.position.distanceTo(a.ref.position.offset(.5,.5,.5))-bot.entity.position.distanceTo(b.ref.position.offset(.5,.5,.5)));
+  const errors=[];
+  for(const {d,ref} of refs){
+    try{
+      await equip(); clearControls(); try{bot.pathfinder.stop();}catch(_){}
+      await bot.lookAt(ref.position.offset(.5,.5,.5),true);
+      await Promise.race([bot.placeBlock(ref,new Vec3(d[0],d[1],d[2])),new Promise((_,rej)=>setTimeout(()=>rej(new Error('place timeout')),5000))]);
+      await new Promise(r=>setTimeout(r,350));
+      const after=blockName(pos);
+      if(after===name||(name.endsWith('_door')&&after.endsWith('_door'))) return {ok:true,block:after};
+      errors.push('ref '+ref.position+' face '+d+' now '+after);
+    }catch(e){ errors.push('ref '+ref.position+' face '+d+': '+String(e.message||e)); await new Promise(r=>setTimeout(r,250)); }
   }
-  throw new Error('no reference block');
+  throw new Error('placement failed '+name+' at '+x+','+y+','+z+': '+errors.join(' | '));
 }
 
 
@@ -357,7 +866,7 @@ async function eatBest() {
   if(bot.food>=20) return {ok:true,food:bot.food,note:'full'};
   const item=COOKED_FOOD.map(n=>bot.inventory.items().find(i=>i.name===n)).find(Boolean)
     || bot.inventory.items().find(i=>['apple','carrot','beetroot','sweet_berries'].includes(i.name))
-    || ((bot.food<=8||bot.health<=10) ? bot.inventory.items().find(i=>['mutton','porkchop','beef','chicken','rabbit','cod','salmon'].includes(i.name)) : null); // raw only as last resort
+    || ((bot.food<=8||bot.health<=10) ? bot.inventory.items().find(i=>['mutton','porkchop','beef','chicken','rabbit','cod','salmon',...(bot.food<=4?['rotten_flesh']:[])].includes(i.name)) : null); // raw only as last resort
   if(!item) return {ok:false,food:bot.food,error:'no food'};
   await bot.equip(item,'hand');
   await bot.consume();
@@ -709,6 +1218,7 @@ function handleIdleWake() {
 
 // ===== Minecraft chat natural-language commands (everyone may instruct) =====
 const chatReplyAt=new Map();
+const chatCommandAt=new Map();
 const pendingChatConfirm=new Map();
 let chatReplyChain=Promise.resolve();
 let lastChatReplyAt=0;
@@ -721,50 +1231,63 @@ function chatLog(channel,username,message,extra={}) {
   console.log('minecraft-chat',JSON.stringify(entry));
   return entry;
 }
-function chatReply(channel,username,message) {
+function chatReply(channel,username,message,opts={}) {
   const text=String(message).slice(0,220);
-  const key=[channel,username,text].join('\u0000');
+  const kind=opts.kind||'result';
+  const key=[channel,username,kind,text].join('\u0000');
   const now=Date.now();
-  if(now-(chatReplyAt.get(key)||0)<10000) return Promise.resolve(false);
+  const dedupeMs=opts.dedupeMs??(kind==='ack'?3000:10000);
+  if(now-(chatReplyAt.get(key)||0)<dedupeMs) return Promise.resolve(false);
   chatReplyAt.set(key,now);
-  chatReplyChain=chatReplyChain.then(async()=>{
-    const wait=Math.max(0,1000-(Date.now()-lastChatReplyAt));
-    if(wait) await new Promise(r=>setTimeout(r,wait));
-    try {
-      if(channel==='whisper') bot.whisper(username,text);
-      else bot.chat(text);
-      lastChatReplyAt=Date.now();
-      console.log('minecraft-chat-reply',JSON.stringify({time:new Date().toISOString(),channel,username,message:text}));
-      return true;
-    } catch(e) {
-      console.log('minecraft-chat-reply-failed',String(e.message||e));
-      return false;
-    }
+  const spacing=opts.priority?100:150;
+  const reservedAt=Math.max(now,lastChatReplyAt+spacing);
+  lastChatReplyAt=reservedAt;
+  const delay=Math.max(0,reservedAt-now);
+  return new Promise(resolve=>{
+    setTimeout(()=>{
+      try {
+        if(channel==='whisper') bot.whisper(username,text);
+        else bot.chat(text);
+        const sentAt=Date.now();
+        console.log('minecraft-chat-reply',JSON.stringify({time:new Date(sentAt).toISOString(),channel,username,message:text,kind,responseMs:opts.receivedAt?sentAt-opts.receivedAt:null,delayMs:delay}));
+        resolve(true);
+      } catch(e) {
+        console.log('minecraft-chat-reply-failed',String(e.message||e));
+        resolve(false);
+      }
+    },delay);
   });
-  return chatReplyChain;
 }
-function parseChatIntent(rawMessage,username,channel='chat') {
+function parseChatIntent(rawMessage,username,channel='chat',commandPrefix=false) {
   const raw=String(rawMessage||'').trim();
   const lower=raw.toLowerCase();
   const compact=lower.replace(/[\s　]+/g,'').replace(/[。．.!！?？、,，]/g,'');
   const botNames=[bot.username,'HelperBot','ボット','bot'].filter(Boolean).map(x=>String(x).toLowerCase());
-  const addressed=channel==='whisper' || botNames.some(n=>compact.includes(n.replace(/[\s　]+/g,'')));
-  const requestLike=addressed || /(して|してください|ください|お願い|頼む|てほしい|なさい|しろ|来て|行って|待って|止まって|食べて|教えて|見せて|やめて|片付けて|捨てて|追いかけて|ついてきて|付いてきて)$/.test(compact) || /(して|ください|お願い|教えて|見せて|来て|行って|待って|止まって|食べて|やめて|片付けて|捨てて|追いかけて|ついてきて|付いてきて|掘って|壊して|使って|投げて|置いて|攻撃して|倒して|殺して|取って|出して|入れて|開けて|寝て|眠って)/.test(compact);
+  const addressed=commandPrefix || botNames.some(n=>compact.includes(n.replace(/[\s　]+/g,'')));
+  const requestLike=commandPrefix || addressed || /(して|してください|ください|お願い|頼む|てほしい|なさい|しろ|来て|行って|待って|止まって|食べて|教えて|見せて|やめて|片付けて|捨てて|追いかけて|ついてきて|付いてきて)$/.test(compact) || /(して|ください|お願い|教えて|見せて|来て|行って|待って|止まって|食べて|やめて|片付けて|捨てて|追いかけて|ついてきて|付いてきて|掘って|壊して|使って|投げて|置いて|攻撃して|倒して|殺して|取って|出して|入れて|開けて|寝て|眠って)/.test(compact);
   const questionLike=/[?？]$/.test(raw) || /(教えて|見せて|何|どこ|どう|ですか|ますか|ある|いる|持って)/.test(compact);
 
-  if(raw.startsWith('/')) return {intent:'dangerous',reason:'server-command',addressed,requestLike:true};
-  if(raw.startsWith('!')) {
-    const parts=raw.slice(1).trim().split(/\s+/).filter(Boolean);
-    const cmd=(parts.shift()||'').toLowerCase();
-    const known=['help','status','stop','eat','poppy','goto','come','follow','unfollow','inventory','sleep'];
-    if(!known.includes(cmd)) return {intent:'unknown',command:cmd,addressed:true,requestLike:true};
-    if(cmd==='goto') {
-      const nums=parts.map(Number);
-      if(nums.length!==3 || nums.some(n=>!Number.isFinite(n))) return {intent:'ambiguous',reason:'goto-coordinates',addressed:true,requestLike:true};
-      return {intent:'goto',args:{x:nums[0],y:nums[1],z:nums[2]},addressed:true,requestLike:true,compat:true};
+  // Only messages beginning with half-width ! are instructions. Ordinary
+  // chat (and whispers without !) are logged but never executed.
+  if(!commandPrefix && !raw.startsWith('!')) return {intent:null,reason:'non-command',addressed:false,requestLike:false};
+  if(raw.startsWith('/')) return {intent:'dangerous',reason:'server-command',addressed:true,requestLike:true};
+  if(!commandPrefix && raw.startsWith('!')) {
+    const body=raw.slice(1).trim();
+    const parts=body.split(/\s+/).filter(Boolean);
+    const cmd=(parts[0]||'').toLowerCase();
+    const known=['help','status','stop','eat','poppy','goto','come','follow','unfollow','inventory','sleep','exit'];
+    if(known.includes(cmd)) {
+      parts.shift();
+      if(cmd==='goto') {
+        const nums=parts.map(Number);
+        if(nums.length!==3 || nums.some(n=>!Number.isFinite(n))) return {intent:'ambiguous',reason:'goto-coordinates',addressed:true,requestLike:true};
+        return {intent:'goto',args:{x:nums[0],y:nums[1],z:nums[2]},addressed:true,requestLike:true,compat:true};
+      }
+      if(cmd==='follow') return {intent:'follow',args:{target:parts[0]||username},addressed:true,requestLike:true,compat:true};
+      return {intent:cmd,args:{},addressed:true,requestLike:true,compat:true};
     }
-    if(cmd==='follow') return {intent:'follow',args:{target:parts[0]||username},addressed:true,requestLike:true,compat:true};
-    return {intent:cmd,args:{},addressed:true,requestLike:true,compat:true};
+    // Natural language after !, e.g. !-176 66 254 / !x=0 y=64 z=0へ行って / !はい
+    return parseChatIntent(body,username,channel,true);
   }
 
   const yes=/^(はい|うん|お願い|お願いします|そうして|やって|ok|オーケー)$/.test(compact);
@@ -774,12 +1297,55 @@ function parseChatIntent(rawMessage,username,channel='chat') {
     pendingChatConfirm.delete(username);
   }
 
+  // Fast deterministic paths for common safe digging-job instructions.
+  // These must not wait for the free AI queue.
+  if(commandPrefix) {
+    const hasCoord=/(x\s*=|y\s*=|z\s*=|-?\d+(?:\.\d+)?[\s,、\/-]+-?\d+(?:\.\d+)?[\s,、\/-]+-?\d+(?:\.\d+)?)/.test(lower);
+    if(/(一度退出|退出して|退出してください|サーバーから抜けて|ログアウトして)/.test(compact)) return {intent:'exit',args:{},addressed:true,requestLike:true,fast:true};
+    if(/足場/.test(compact)&&/(置かない|置くな|禁止|使わない|やめて|なしで)/.test(compact)) return {intent:'no_scaffold',args:{},addressed:true,requestLike:true,fast:true};
+    if(/チェスト/.test(compact)&&/(入れなくていい|回収しなくていい|しまわなくていい|入れないで|回収しないで)/.test(compact)) return {intent:'no_chest',args:{},addressed:true,requestLike:true,fast:true};
+    if(/(露天掘り|チャンク掘り|掘削)/.test(compact)&&/(止めて|停止|やめて|中断)/.test(compact)) return {intent:'dig_stop',args:{},addressed:true,requestLike:true,fast:true};
+    if(!hasCoord&&(((/(露天掘り|チャンク掘り|掘削)/.test(compact)&&/(続けて|再開|開始|お願い)/.test(compact))||/(掘り続けて|掘削続けて)/.test(compact)))) return {intent:'dig_continue',args:{},addressed:true,requestLike:true,fast:true};
+    if(/(水流エレベーター|水流|はしご|梯子)/.test(compact)&&/(使って|登って|登て|上がって|移動|お願い|来て|きて)/.test(compact)) return {intent:'vertical_recovery',args:{},addressed:true,requestLike:true,fast:true};
+    if(/(こっちきて|こっち来て|ここきて|ここ来て|kite|きて|来て)/.test(compact)&&/(エレベータ|水流|はしご|梯子)/.test(compact)) return {intent:'come_elevator',args:{},addressed:true,requestLike:true,fast:true};
+    if(/^(こっちきて|こっち来て|ここきて|ここ来て|kite|きて)$/.test(compact)) return {intent:'come',args:{},addressed:true,requestLike:true,fast:true};
+    if(/(上に来て|上にきて|上がってきて|上がって来て|登ってきて|登って来て)/.test(compact)) return {intent:'vertical_recovery',args:{},addressed:true,requestLike:true,fast:true};
+    if(/(死なない|落ちても大丈夫|落下しても大丈夫|そのまま落ちて)/.test(compact)) return {intent:'fall_ok',args:{},addressed:true,requestLike:true,fast:true};
+    if(/(進捗|どこまで掘|掘削状況|あと何|残り)/.test(compact)) return {intent:'dig_status',args:{},addressed:true,requestLike:true,fast:true};
+  }
+
+  // Open-pit specification via ! chat. Record it first; digging starts only
+  // after range/depth/storage and tools/food are confirmed.
+  if(commandPrefix && /(露天掘り|チャンク掘り|掘る範囲|範囲|深さ|保管先|ブロック壊して|掘って|掘る)/.test(compact)) {
+    const triples=[];
+    const xyzRe=/x\s*=\s*(-?\d+(?:\.\d+)?)[\s,、]+y\s*=\s*(-?\d+(?:\.\d+)?)[\s,、]+z\s*=\s*(-?\d+(?:\.\d+)?)/gi;
+    let tm;
+    while((tm=xyzRe.exec(lower))!==null) triples.push({x:Number(tm[1]),y:Number(tm[2]),z:Number(tm[3])});
+    if(!triples.length) {
+      const nums=(lower.match(/-?\d+(?:\.\d+)?/g)||[]).map(Number);
+      for(let i=0;i+2<nums.length;i+=3) triples.push({x:nums[i],y:nums[i+1],z:nums[i+2]});
+    }
+    if(triples.length) return {intent:'ai_review',args:{raw,triples,kind:'dig_spec'},addressed:true,requestLike:true};
+    return {intent:'ai_review',args:{raw,kind:'dig_spec_incomplete'},addressed:true,requestLike:true};
+  }
   const poppyIntent=/ポピー/.test(compact) && /(処理|片付|捨|取|回収|集め|チェスト)/.test(compact);
+  // Chat coordinates take priority for the open-pit job. Accept a bare
+  // coordinate as a destination after confirmation, including messages that
+  // mention digging; range/depth/storage are confirmed separately.
+  let earlyCoord=null;
+  let earlyMatch=lower.match(/x\s*=\s*(-?\d+(?:\.\d+)?)[\s,、]+y\s*=\s*(-?\d+(?:\.\d+)?)[\s,、]+z\s*=\s*(-?\d+(?:\.\d+)?)/);
+  if(!earlyMatch) earlyMatch=lower.match(/(-?\d+(?:\.\d+)?)[\s,、\/]+(-?\d+(?:\.\d+)?)[\s,、\/]+(-?\d+(?:\.\d+)?)/);
+  if(earlyMatch) earlyCoord={x:Number(earlyMatch[1]),y:Number(earlyMatch[2]),z:Number(earlyMatch[3])};
+  if(earlyCoord && /(行って|移動|向かって|来て|進んで|目指して|集合|目的地|場所|座標|露天掘り|チャンク掘り|掘って|掘る|goto)/.test(compact)) {
+    if(![earlyCoord.x,earlyCoord.y,earlyCoord.z].every(Number.isFinite) || earlyCoord.y<-64 || earlyCoord.y>320) return {intent:'ambiguous',reason:'goto-coordinates',addressed,requestLike:true};
+    if(/(行って|移動|向かって|来て|進んで|目指して|集合|goto)/.test(compact)) return {intent:'goto',args:earlyCoord,addressed,requestLike:true};
+    return {intent:'ambiguous',reason:'goto-confirm',args:earlyCoord,addressed,requestLike:true};
+  }
   const dangerous=
     /(掘って|掘り|採掘|壊して|破壊|設置して|ブロック置|置いてください|攻撃|倒して|殺して|エンダーパール.*(使|投げ)|テレポート|tpして|opください|サーバーコマンド|コマンド実行)/.test(compact) ||
     (/(捨てて|投げて|落として)/.test(compact) && !poppyIntent) ||
     (/チェスト/.test(compact) && /(取って|出して|入れて|開けて)/.test(compact) && !poppyIntent);
-  if(dangerous && requestLike) return {intent:'dangerous',reason:'safety-limit',addressed,requestLike};
+  if(dangerous && requestLike) return {intent:'ai_review',args:{raw,kind:'safety_review'},reason:'safety-review',addressed,requestLike};
   if(poppyIntent && requestLike) return {intent:'poppy',args:{},addressed,requestLike};
 
   // Coordinates: x/y/z form or three numbers, only with movement wording.
@@ -791,7 +1357,7 @@ function parseChatIntent(rawMessage,username,channel='chat') {
     if(![coord.x,coord.y,coord.z].every(Number.isFinite) || coord.y<-64 || coord.y>320) return {intent:'ambiguous',reason:'goto-coordinates',addressed,requestLike};
     return {intent:'goto',args:coord,addressed,requestLike};
   }
-  if(coord && addressed) return {intent:'ambiguous',reason:'goto-confirm',args:coord,addressed,requestLike};
+  if(coord) return {intent:'ambiguous',reason:'goto-confirm',args:coord,addressed,requestLike:true};
 
   if(/(追従やめて|追従をやめて|ついてこなくていい|付いてこなくていい|追いかけなくていい|フォローやめて)/.test(compact)) return {intent:'unfollow',args:{},addressed,requestLike:true};
   let followTarget=null;
@@ -803,7 +1369,7 @@ function parseChatIntent(rawMessage,username,channel='chat') {
     if(!/^[A-Za-z0-9_]{3,16}$/.test(followTarget)) return {intent:'ambiguous',reason:'follow-target',args:{target:followTarget},addressed,requestLike:true};
     return {intent:'follow',args:{target:followTarget},addressed,requestLike:true};
   }
-  if(/(ベッドで寝|ベッド.*寝て|夜.*寝て|寝てください|寝てほしい|眠って|就寝して)/.test(compact) || compact==='寝て') return {intent:'sleep',args:{},addressed,requestLike:true};
+  if(/(ベッドで寝|ベッド.*寝て|ベットで寝|ベット.*寝て|夜.*寝て|寝てください|寝てほしい|眠って|就寝して)/.test(compact) || compact==='寝て') return {intent:'sleep',args:{},addressed,requestLike:true};
   if(/(こっち来て|こっちへ来て|私のところへ来て|僕のところへ来て|俺のところへ来て|ここへ来て|ここに来て|来てください)/.test(compact)) return {intent:'come',args:{},addressed,requestLike:true};
   if(/(止まって|止まれ|ストップ|待機して|その場で待|待ってて|待っていて)/.test(compact) || compact==='待って') return {intent:'stop',args:{},addressed,requestLike:true};
   if(/(何ができる|使い方|ヘルプ|コマンド教えて|できること教えて)/.test(compact)) return {intent:'help',args:{},addressed,requestLike:true};
@@ -811,7 +1377,7 @@ function parseChatIntent(rawMessage,username,channel='chat') {
   if(/(食べて|食事して|ご飯食べて|ごはん食べて|空腹だよ.*食|お腹空いた.*食)/.test(compact)) return {intent:'eat',args:{},addressed,requestLike:true};
   if(/(今どこ|どこにいる|状態教えて|状態は|ステータス|hpは|体力は|空腹は|お腹は|座標教えて|座標は)/i.test(compact) && (questionLike||requestLike)) return {intent:'status',args:{},addressed,requestLike:true};
   if(/ポピー/.test(compact) && (addressed||questionLike)) return {intent:'ambiguous',reason:'poppy-confirm',addressed,requestLike};
-  if(addressed && requestLike) return {intent:'unknown',addressed,requestLike};
+  if(addressed && requestLike) return {intent:'ai_review',args:{raw,kind:'natural_language'},addressed,requestLike};
   return {intent:null,addressed,requestLike:false};
 }
 function chatStatusText() {
@@ -826,23 +1392,46 @@ function chatInventoryText() {
   return parts.length ? ('持ち物: '+parts.join('、')).slice(0,220) : '持ち物はありません';
 }
 function stopChatMovement() {
+  const dig=autopilot.skills?.find(x=>x.name==='chunk_dig'&&x.status==='running');
+  if(dig){ autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:false}; try{ cancelSkill(dig.id,'chat stop'); }catch(_){} recordOpt('chatStopCancelsDig'); }
   autopilot.goal={type:'idle'}; autopilot.currentTaskId=null; autopilot.tasks=[];
   autopilot.exploreTarget=null; autopilot.exploreUntil=0; autopilot.pathKey='';
   clearControls(); try{bot.pathfinder.stop();}catch(_){}
   apAction('idle-only','standing still');
 }
 async function handleChatCommand(channel,username,message) {
+  const receivedAt=Date.now();
   if(!cfg.idleOnly || username===bot.username) return;
+  const rawMessage=String(message||'').trim();
+  if(rawMessage.startsWith('!')) {
+    const dupKey=[channel,username,rawMessage.toLowerCase().replace(/[\s　]+/g,'').replace(/[。．.!！?？、,，]/g,'')].join('\u0000');
+    if(receivedAt-(chatCommandAt.get(dupKey)||0)<3000) {
+      chatLog(channel,username,message,{intent:null,reason:'duplicate-suppressed',receivedAt,duplicate:true});
+      console.log('minecraft-chat-duplicate-suppressed',JSON.stringify({channel,username,message,receivedAt}));
+      return;
+    }
+    chatCommandAt.set(dupKey,receivedAt);
+  }
   const parsed=parseChatIntent(message,username,channel);
-  chatLog(channel,username,message,{intent:parsed.intent,args:parsed.args||null,reason:parsed.reason||null,addressed:!!parsed.addressed});
+  chatLog(channel,username,message,{intent:parsed.intent,args:parsed.args||null,reason:parsed.reason||null,addressed:!!parsed.addressed,receivedAt,fast:!!parsed.fast});
   if(!parsed.intent) return;
+  recordOpt('chatIntent:'+(parsed.intent||'none')); if(parsed.fast) recordOpt('chatFast'); if(parsed.intent==='ai_review') recordOptFailure('chat ai_review');
+  const needsAck=['ai_review','dangerous','unknown','eat','sleep','poppy','vertical_recovery','come_elevator'].includes(parsed.intent);
+  let ackAt=null;
+  if(needsAck) {
+    const ackText=['ai_review','dangerous','unknown'].includes(parsed.intent)?'受付しました。確認します。':'受付しました。実行します。';
+    await chatReply(channel,username,ackText,{priority:true,kind:'ack',receivedAt});
+    ackAt=Date.now();
+  }
   if(parsed.intent==='ambiguous') {
     if(parsed.reason==='poppy-confirm') {
       pendingChatConfirm.set(username,{parsed:{intent:'poppy',args:{}},expiresAt:Date.now()+30000});
-      await chatReply(channel,username,'ポピー処理をしますか？「はい」で実行します');
+      await chatReply(channel,username,'ポピー処理をしますか？「!はい」で実行します');
     } else if(parsed.reason==='goto-confirm') {
       pendingChatConfirm.set(username,{parsed:{intent:'goto',args:parsed.args},expiresAt:Date.now()+30000});
-      await chatReply(channel,username,`座標(${parsed.args.x},${parsed.args.y},${parsed.args.z})へ移動しますか？「はい」で実行します`);
+      await chatReply(channel,username,`座標(${parsed.args.x},${parsed.args.y},${parsed.args.z})へ移動しますか？「!はい」で実行します`);
+    } else if(parsed.reason==='dig-spec') {
+      await chatReply(channel,username,'掘る範囲を指定してください。例: !露天掘り x=-180 y=66 z=250 から x=-160 y=60 z=270 保管チェスト x=-192 y=68 z=257');
     } else if(parsed.reason==='follow-target') {
       await chatReply(channel,username,'追従するプレイヤー名を正確に教えてください');
     } else {
@@ -854,12 +1443,120 @@ async function handleChatCommand(channel,username,message) {
     await chatReply(channel,username,'寝ています。朝まで待機します');
     return;
   }
-  if(parsed.intent==='dangerous') { await chatReply(channel,username,'安全のため、その指示は実行できません'); return; }
-  if(parsed.intent==='unknown') { await chatReply(channel,username,'その指示には対応できません。「何ができる？」で確認できます'); return; }
+  if(parsed.intent==='ai_review' || parsed.intent==='dangerous' || parsed.intent==='unknown') {
+    const entry={id:'ai-'+Date.now()+'-'+Math.random().toString(36).slice(2,8),time:new Date(receivedAt).toISOString(),receivedAt,ackAt,ackMs:ackAt?ackAt-receivedAt:null,channel,username,message,kind:parsed.args?.kind||parsed.intent,args:parsed.args||null,status:'pending-ai'};
+    autopilot.aiChatQueue=[...(autopilot.aiChatQueue||[]),entry].slice(-100);
+    try{ fs.appendFileSync('ai_chat_queue.jsonl',JSON.stringify(entry)+'\n'); }catch(e){ console.log('ai queue write fail',String(e.message||e)); }
+    console.log('minecraft-ai-queue',JSON.stringify(entry));
+    return;
+  }
   try {
     switch(parsed.intent) {
+      case 'dig_spec_legacy': {
+        autopilot.digSpec={time:new Date().toISOString(),channel,username,raw:parsed.args.raw,triples:parsed.args.triples};
+        console.log('minecraft-dig-spec',JSON.stringify(autopilot.digSpec));
+        const t=parsed.args.triples.map(v=>`(${v.x},${v.y},${v.z})`).join(' / ');
+        await chatReply(channel,username,`露天掘り指定を記録しました: ${t}。開始前に範囲・深さ・保管先とツールを確認します。まだ掘りません`);
+        return;
+      }
+      case 'exit': {
+        await chatReply(channel,username,'了解しました。一度退出します。',{priority:true,kind:'result',receivedAt});
+        clearControls(); try{bot.pathfinder.stop();}catch(_){}
+        setTimeout(()=>process.exit(0),700);
+        return;
+      }
+      case 'no_scaffold': {
+        cfg.noScaffold=true;
+        try{ fs.writeFileSync('no_scaffold.flag',''); }catch(_){}
+        await chatReply(channel,username,'了解しました。足場は置かず、水流エレベーター・はしご・既存地形だけを使います。届かないセルはスキップします。',{priority:true,kind:'result',receivedAt});
+        return;
+      }
+      case 'no_chest':
+      case 'dig_continue': {
+        if(parsed.intent==='no_chest') {
+          try{ fs.writeFileSync('no_chest.flag',''); }catch(_){}
+          autopilot.memory={...(autopilot.memory||{}),chunkDigNoChest:true,chunkDigAuto:true};
+        } else {
+          autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:true};
+        }
+        saveAutopilotState();
+        chunkDigAutoLastStartAt=0;
+        const running=autopilot.skills.some(x=>x.name==='chunk_dig'&&x.status==='running');
+        if(!running) { try{ chunkDigAutoTick(); }catch(e){ console.log('chat dig continue tick fail',String(e.message||e)); } }
+        await chatReply(channel,username,parsed.intent==='no_chest'?'了解しました。チェストへは入れず、露天掘りを続けます。':'了解しました。露天掘りを続けます。',{priority:true,kind:'result',receivedAt});
+        return;
+      }
+      case 'dig_stop': {
+        autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:false};
+        saveAutopilotState();
+        const running=autopilot.skills.find(x=>x.name==='chunk_dig'&&x.status==='running');
+        if(running) cancelSkill(running.id,'chat dig stop');
+        stopChatMovement();
+        await chatReply(channel,username,'了解しました。掘削を止めて待機します。',{priority:true,kind:'result',receivedAt});
+        return;
+      }
+      case 'dig_status': {
+        const st=chunkDigLoadState();
+        const txt=st?`露天掘り y=${st.yTop}〜${st.yBottom}層 ${st.nextIndex}/1024（掘削${st.dug}・スキップ${st.skipped}）現在(${Math.round(bot.entity.position.x)},${Math.round(bot.entity.position.y)},${Math.round(bot.entity.position.z)}) HP${bot.health} 空腹${bot.food}`:'露天掘りの状態がありません';
+        await chatReply(channel,username,txt,{priority:true,kind:'result',receivedAt});
+        return;
+      }
+      case 'fall_ok': {
+        await chatReply(channel,username,'了解しました。落下しても大丈夫とのことなので、そのまま作業を続けます。HPは確認しながら進めます。',{priority:true,kind:'result',receivedAt});
+        const running=autopilot.skills.some(x=>x.name==='chunk_dig'&&x.status==='running');
+        if(!running&&autopilot.memory?.chunkDigAuto!==false){ chunkDigAutoLastStartAt=0; try{ chunkDigAutoTick(); }catch(_){} }
+        return;
+      }
+      case 'come_elevator': {
+        const entity=bot.players[username]?.entity;
+        if(entity?.position){
+          const dig=autopilot.skills.find(x=>x.name==='chunk_dig'&&x.status==='running');
+          if(dig){ autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:false}; cancelSkill(dig.id,'chat come_elevator'); }
+          autopilot.goal={type:'goto',x:entity.position.x,y:entity.position.y,z:entity.position.z,range:2,notify:{channel,username},deadline:Date.now()+300000,lastMoveAt:Date.now(),lastPos:bot.entity.position.clone()};
+          autopilot.currentTaskId=null; autopilot.tasks=[]; autopilot.pathKey='';
+          await chatReply(channel,username,'了解しました。あなたの位置へ向かいます。足場は置きません。',{priority:true,kind:'result',receivedAt});
+          return;
+        }
+        await chatReply(channel,username,'あなたの位置が見えません。水流エレベーターで上へ行きます。',{priority:true,kind:'result',receivedAt});
+        const dig2=autopilot.skills.find(x=>x.name==='chunk_dig'&&x.status==='running');
+        if(dig2){ autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:false}; cancelSkill(dig2.id,'chat come_elevator'); await new Promise(r=>setTimeout(r,800)); }
+        const wr=await waterVerticalMove(64,null).catch(e=>({ok:false,error:String(e.message||e)}));
+        await chatReply(channel,username,wr.ok?'水流エレベーターで上まで来ました。':'水流エレベーターだけでは上まで届きませんでした。座標を!付きで教えてください。',{priority:true,kind:'result',receivedAt});
+        return;
+      }
+      case 'vertical_recovery': {
+        const runningDig=autopilot.skills.find(x=>x.name==='chunk_dig'&&x.status==='running');
+        if(runningDig) {
+          // Actually interrupt digging, go up, then resume digging.
+          await chatReply(channel,username,'了解しました。掘削を止めて水流エレベーター・はしごで上へ行きます。終わったら掘削を再開します。',{priority:true,kind:'result',receivedAt});
+          cancelSkill(runningDig.id,'chat vertical_recovery');
+          await new Promise(r=>setTimeout(r,800));
+          const st0=chunkDigLoadState();
+          const ty=st0?st0.yTop+1:64;
+          let ok2=bot.entity.position.y>=ty-1;
+          if(!ok2){ const lad=await chunkDigLadderClimb(null,ty).catch(()=>({ok:false})); ok2=!!lad.ok||bot.entity.position.y>=ty-1; }
+          if(!ok2){ const wr2=await waterVerticalMove(Math.max(ty,64),null).catch(e=>({ok:false,error:String(e.message||e)})); ok2=!!wr2.ok||bot.entity.position.y>=ty-1; }
+          await chatReply(channel,username,ok2?'上へ移動しました。掘削を再開します。':'水流・はしご・既存地形だけでは上がれませんでした。掘削を再開します。',{priority:true,kind:'result',receivedAt});
+          autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:true}; saveAutopilotState();
+          chunkDigAutoLastStartAt=0; try{ chunkDigAutoTick(); }catch(_){}
+          return;
+        }
+        const st=chunkDigLoadState();
+        const targetY=st?(bot.entity.position.y<st.yBottom+1?st.yBottom+1:st.yTop+1):bot.entity.position.y;
+        let ok=Math.abs(bot.entity.position.y-targetY)<=1.5;
+        if(!ok&&bot.entity.position.y<targetY-1) {
+          const ladder=await chunkDigLadderClimb(null,targetY).catch(e=>({ok:false,error:String(e.message||e)}));
+          ok=!!ladder.ok||bot.entity.position.y>=targetY-1;
+          if(!ok) { const wr=await waterVerticalMove(targetY,null).catch(e=>({ok:false,error:String(e.message||e)})); ok=!!wr.ok||bot.entity.position.y>=targetY-1; }
+        } else if(!ok&&bot.entity.position.y>targetY+1) {
+          const wr=await waterVerticalMove(targetY,null).catch(e=>({ok:false,error:String(e.message||e)}));
+          ok=!!wr.ok||Math.abs(bot.entity.position.y-targetY)<=2.5;
+        }
+        await chatReply(channel,username,ok?'水流エレベーター・はしご・既存地形で移動しました。':'水流エレベーター・はしご・既存地形だけでは届きませんでした。足場は置きません。',{priority:true,kind:'result',receivedAt});
+        return;
+      }
       case 'help':
-        await chatReply(channel,username,'自然言語で指示できます: 状態教えて / こっち来て / ついてきて / 止まって / ご飯食べて / ポピー処理して / ベッドで寝て / 持ち物教えて / x=-837 y=52 z=-513へ行って');
+        await chatReply(channel,username,'指示は文頭に半角!を付けてください。例: !状態教えて / !こっち来て / !止まって / !x=-176 y=66 z=254へ行って');
         return;
       case 'status': await chatReply(channel,username,chatStatusText()); return;
       case 'inventory': await chatReply(channel,username,chatInventoryText()); return;
@@ -904,6 +1601,8 @@ async function handleChatCommand(channel,username,message) {
       case 'come':
       case 'follow': {
         if(autopilot.idleSleepBusy || autopilot.idlePoppyBusy || autopilot.idleEating || autopilot.chatActionBusy) { await chatReply(channel,username,'今は別の処理中です。終わってから指示してください'); return; }
+        const digRun=autopilot.skills.find(x=>x.name==='chunk_dig'&&x.status==='running');
+        if(digRun){ autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:false}; cancelSkill(digRun.id,'chat move'); recordOpt('chatMoveCancelsDig'); }
         autopilot.manualWakeUntil=Date.now()+300000;
         if(parsed.intent==='follow') {
           const target=parsed.args.target||username;
@@ -938,8 +1637,8 @@ async function fightTarget(req) {
   let target=null;
   const findTarget=()=>{
     if(req.entityId && bot.entities[req.entityId]) return bot.entities[req.entityId];
-    const names=req.names?new Set(req.names):null;
-    return Object.values(bot.entities).filter(e=>e&&e.position&&e!==bot.entity&&(e.type==='mob'||e.type==='animal')&&(!names||names.has(e.name)))
+    const names=req.names?new Set(req.names):(req.name?new Set([req.name]):null);
+    return Object.values(bot.entities).filter(e=>e&&e.position&&e!==bot.entity&&(['mob','animal','hostile','passive'].includes(e.type))&&(!names||names.has(e.name)))
       .sort((a,b)=>a.position.distanceTo(bot.entity.position)-b.position.distanceTo(bot.entity.position))[0]||null;
   };
   target=findTarget();
@@ -1082,9 +1781,24 @@ function isThreat(e){
   const dy=Math.abs(e.position.y-p.y);
   const dist=e.position.distanceTo(p);
   if(RANGED_HOSTILES.has(e.name)) return dist<=16&&dy<=8&&hasLineOfSight(e);
+  const tod=bot.time?.timeOfDay??0;
+  if(['spider','cave_spider'].includes(e.name)&&tod>=1000&&tod<12000) return dist<=2.5&&dy<=2;
   return dist<=12&&dy<=3.5&&(horizontal<=3||hasLineOfSight(e));
 }
 function nearestThreat(){ return nearestEntity(e=>isThreat(e)); }
+function nearestHostileDistance(){
+  if(!bot.entity?.position) return 999;
+  let best=999;
+  for(const e of Object.values(bot.entities||{})){
+    if(!e?.position||!HOSTILES.has(e.name)) continue;
+    if(Math.abs(e.position.y-bot.entity.position.y)>6) continue;
+    const d=e.position.distanceTo(bot.entity.position);
+    const tod=bot.time?.timeOfDay??0;
+    if(['spider','cave_spider'].includes(e.name)&&tod>=1000&&tod<12000&&d>3) continue;
+    best=Math.min(best,d);
+  }
+  return best;
+}
 const autopilot={
   goal:{type:'idle'}, home:null, bed:null, status:'idle', lastAction:'init', lastActionAt:Date.now(),
   manualBusy:0, ticking:false, pathKey:'', pathIssuedAt:0, replanCount:0,
@@ -1101,14 +1815,14 @@ function autopilotState(){
     escalation:autopilot.escalation,blacklist:autopilot.blacklist,emergency:autopilot.emergency||null,execution:(typeof executionStatus==='function'?executionStatus():null), plan:autopilot.plan||null, skills:autopilot.skills.slice(-10), memory:autopilot.memory, intervention:interventionStatus()};
 }
 function apAction(status,action){
-  if(autopilot.status!==status || autopilot.lastAction!==action){
+  if((autopilot.status!==status || autopilot.lastAction!==action) && Date.now()-(autopilot.lastActionLogAt||0)>2000){ autopilot.lastActionLogAt=Date.now();
     console.log('autopilot',status,action,'pos',bot.entity?.position,'hp',bot.health,'food',bot.food,'time',bot.time?.timeOfDay);
   }
   autopilot.status=status; autopilot.lastAction=action; autopilot.lastActionAt=Date.now();
 }
 
 // ===== Priority 1-3: emergency control, unified execution units, conditional retry =====
-const SAFE_SKILLS=new Set(['go_home','sleep','eat']);
+const SAFE_SKILLS=new Set(['go_home','sleep','eat','deposit_chest']);
 const SAFE_TASK_TYPES=new Set(['home','sleep','eat','idle']);
 const RECOVERY_SKILLS=new Set(['hunt_food','gather_wood','gather_stone','craft_tools','eat','sleep','go_home']);
 function isSafeSkill(name){ return SAFE_SKILLS.has(name); }
@@ -1124,7 +1838,7 @@ function executionKeyForTask(task){
 function predictedDurationSec(name,type,params={}){
   const ti=(typeof timeInfo==='function')?timeInfo():{homeEtaSec:null,secToDawn:300};
   const homeEta=ti.homeEtaSec||120;
-  const table={go_home:homeEta+30,sleep:Math.max(60,ti.secToDawn||300),eat:30,hunt_sheep:210,hunt_food:180,gather_wood:150,gather_stone:180,craft_tools:210,make_bed:90,deposit_chest:90,mine_iron:240,build_gate:120,enter_nether:180,goto:120,hunt:180,home:homeEta+30,follow:180,skill:180};
+  const table={go_home:homeEta+30,sleep:Math.max(60,ti.secToDawn||300),eat:30,hunt_sheep:210,hunt_food:180,gather_wood:150,gather_stone:180,craft_tools:210,build_house:300,build_stairs:180,make_bed:90,deposit_chest:90,mine_iron:240,build_gate:120,enter_nether:180,goto:120,chunk_dig:600,hunt:180,home:homeEta+30,follow:180,skill:180};
   return table[name]||table[type]||180;
 }
 function defaultTimeoutMs(name,type,params={}){
@@ -1149,6 +1863,7 @@ function ensureRetryState(){
   autopilot.memory.retry.cooldowns=autopilot.memory.retry.cooldowns||{};
   autopilot.memory.retry.history=autopilot.memory.retry.history||[];
   autopilot.memory.avoidSectors=autopilot.memory.avoidSectors||[];
+  for(const rec of Object.values(autopilot.memory.retry.cooldowns)) if(rec.class==='hostile'&&rec.updatedAt&&rec.retryAt>rec.updatedAt+300000) rec.retryAt=rec.updatedAt+300000;
   return autopilot.memory.retry;
 }
 function classifyFailureReason(reason,skillName=''){
@@ -1157,7 +1872,8 @@ function classifyFailureReason(reason,skillName=''){
   if(/hostile|flee|danger|enemy|creeper|zombie|skeleton|spider/.test(r)) return 'hostile';
   if(/hp-critical|food-critical/.test(r)) return 'critical';
   if(/home-distance|stagnation/.test(r)) return 'hostile';
-  if(/missing|need .*wool|need .*planks|no recipe|materials|obsidian|flint|deferred safety/.test(r)) return 'material';
+  if(/placement failed|server refused to place|must be holding/.test(r)) return 'placement';
+  if(/missing|need .*wool|need .*planks|no recipe|materials|obsidian|flint|deferred safety|no chest/.test(r)) return 'material';
   if(/unreachable|no .*reachable|no open|no sheep|no prey|not visible|no .*found|no place|occupied/.test(r)) return 'unreachable';
   if(/stuck|loop|blacklist|escalation|same-area|stagnat/.test(r)) return 'stuck';
   if(/timeout|timed out|deadline|paused-expired|deferred-expired/.test(r)) return 'timeout';
@@ -1171,10 +1887,14 @@ function retryPlanForFailure(skillName,reason,params={},opts={}){
   const prev={...(params||{})};
   const next={...prev};
   let fallback='go_home', baseCooldownMs=60000;
-  if(cls==='material'){
+  if(cls==='placement'){
+    baseCooldownMs=30000; fallback='gather_wood'; next.nearHomeOnly=true;
+  } else if(cls==='material'){
     baseCooldownMs=60000;
-    if(/cobble|stone|furnace/.test(String(reason).toLowerCase())) fallback='gather_stone';
+    if(/planks=0|wooden_pickaxe|need .*planks/.test(String(reason).toLowerCase())) fallback='gather_wood';
+    else if(/cobble|stone|furnace/.test(String(reason).toLowerCase())) fallback='gather_stone';
     else if(/wool|sheep/.test(String(reason).toLowerCase())) fallback='hunt_sheep';
+    else if(skillName==='build_house'||skillName==='build_stairs') fallback='gather_wood';
     else if(/obsidian|flint/.test(String(reason).toLowerCase())) fallback='mine_iron';
     else fallback='gather_wood';
     if(next.count) next.count=Math.max(1,Math.ceil(next.count/2));
@@ -1196,18 +1916,24 @@ function retryPlanForFailure(skillName,reason,params={},opts={}){
     baseCooldownMs=120000; fallback='go_home'; next.alternateRoute=true; next.nearHomeOnly=true;
     next.searchRadius=Math.max(16,Math.floor((prev.searchRadius||32)/2));
   } else if(cls==='timeout'){
-    baseCooldownMs=120000; fallback='go_home';
-    if(next.count) next.count=Math.max(1,Math.ceil(next.count/2));
-    next.searchRadius=Math.max(16,Math.floor((prev.searchRadius||32)/2));
-    next.maxDistance=Math.max(12,Math.floor((prev.maxDistance||32)/2));
-    next.nearHomeOnly=true;
+    if(/no-prey/.test(String(reason).toLowerCase())&&(skillName==='hunt_food'||skillName==='hunt_sheep')){
+      baseCooldownMs=60000; fallback='gather_wood'; next.count=1;
+      next.searchRadius=Math.min(64,Math.max(36,(prev.searchRadius||24)+12));
+      next.nearHomeOnly=true; next.recovery=false;
+    } else {
+      baseCooldownMs=120000; fallback='go_home';
+      if(next.count) next.count=Math.max(1,Math.ceil(next.count/2));
+      next.searchRadius=Math.max(16,Math.floor((prev.searchRadius||32)/2));
+      next.maxDistance=Math.max(12,Math.floor((prev.maxDistance||32)/2));
+      next.nearHomeOnly=true;
+    }
   } else if(cls==='critical'){
     baseCooldownMs=60000; fallback='go_home'; next.count=1; next.searchRadius=24; next.nearHomeOnly=true; next.recovery=true;
   } else if(cls==='cancelled'){
     baseCooldownMs=30000; fallback='go_home';
   }
   const multiplier=cls==='night'?1:Math.min(16,Math.pow(2,failures-1));
-  const cooldownMs=Math.min(cls==='night'?7200000:1800000,baseCooldownMs*multiplier);
+  const cooldownMs=Math.min(cls==='night'?7200000:cls==='night'?1800000:300000,baseCooldownMs*multiplier);
   return {class:cls,fallbackAction:fallback,cooldownMs,retryAt:now+cooldownMs,nextParams:next,failures};
 }
 function scheduleRetry(skillName,reason,params={},opts={}){
@@ -1367,38 +2093,42 @@ function chooseReturnDetour(dest){
   const p=bot.entity?.position; if(!p||!dest) return null;
   const homeDistNow=autopilot.home?Math.hypot(p.x-autopilot.home.x,p.z-autopilot.home.z):999;
   let best=null;
-  for(let k=0;k<16;k++){
-    const ang=k*Math.PI/8;
-    for(const radius of [3,5,8,10,14]){
+  for(let k=0;k<8;k++){
+    const ang=k*Math.PI/4;
+    for(const radius of [5,10]){
       const raw={x:p.x+Math.cos(ang)*radius,y:p.y,z:p.z+Math.sin(ang)*radius};
       const cand=clampHomeTarget(raw,44);
       const vc=(typeof voxelCell==='function')?voxelCell(Math.floor(cand.x),Math.floor(cand.z),p.y):null;
       if(!vc||vc.cost>=100||vc.water) continue;
-      let plan=null; try{ plan=(typeof planAStar==='function')?planAStar(cand):null; }catch(_){}
+      let plan=null; try{ plan=(typeof planAStar==='function')?planAStar(cand,{quiet:true}):null; }catch(_){}
       const planLen=plan&&plan.waypoints?plan.waypoints.length:999;
       const homeDist=autopilot.home?Math.hypot(cand.x-autopilot.home.x,cand.z-autopilot.home.z):radius;
+      if(homeDist>homeDistNow+1) continue; if(autopilot.home&&cand.x>autopilot.home.x+3&&vc.y<autopilot.home.y-2) continue;
       const progress=homeDistNow-homeDist;
-      const score=(planLen>=999?10000:planLen*2)+homeDist-progress*2+(vc.cost||0)+Math.abs(vc.y-p.y)*20;
+      const score=(planLen>=999?10000:planLen*2)+homeDist*6-progress*6+(vc.cost||0)+Math.abs(vc.y-p.y)*20;
       if(!best||score<best.score) best={dest:cand,score,planLen,homeDist,angle:ang,radius};
     }
   }
   return best;
 }
+function criticalFoodRecoveryAllowed(st){
+  return !!st&&!st.night&&st.hp>6&&st.food<=4&&st.foodItems===0&&st.hostileDist>16&&st.secToNight>150&&st.homeDist!==null&&st.homeDist<=24;
+}
 function emergencyReasonsForState(st){
   const reasons=[];
   if(!st||st.idleOnly||st.sleeping||st.dead) return reasons;
-  const atHome=st.homeDist!==null&&st.homeDist<=3.5;
-  const recoveryAllowed=!st.night&&st.hostileDist>16&&(atHome||(st.recoveryActive&&st.homeDist!==null&&st.homeDist<=24));
+  const atHome=!!st.insideHouse||(st.homeDist!==null&&st.homeDist<=4.5);
+  const recoveryAllowed=!st.night&&((st.hostileDist>16&&(atHome||(st.recoveryActive&&st.homeDist!==null&&st.homeDist<=24)))||(st.recoveryActive&&st.homeDist!==null&&st.homeDist<=8&&st.hp>6));
   if(st.hostileDist<=12&&st.hp<=10) reasons.push('hostile-low-hp');
   if(st.hp<=6&&!recoveryAllowed) reasons.push('hp-critical');
   if(st.food<=4&&!recoveryAllowed) reasons.push('food-critical');
-  if(st.night&&(st.homeDist===null||st.homeDist>3.5||st.bedDist===null||st.bedDist>4.5||st.activeNonSafe)) reasons.push('night-away-from-bed');
-  if(!st.night&&st.homeDist>3.5&&st.homeEtaSec!==null&&st.secToNight<=st.homeEtaSec+120) reasons.push('sunset-return-deadline');
-  const limit=(st.hp<=10||st.food<=8)?32:44;
+  if(st.night&&!st.insideHouse&&(st.homeDist===null||st.homeDist>4.5||st.bedDist===null||st.bedDist>4.5||st.activeNonSafe)) reasons.push('night-away-from-bed');
+  if(!st.night&&!st.insideHouse&&st.homeDist>4.5&&st.homeEtaSec!==null&&st.secToNight<=st.homeEtaSec+45) reasons.push('sunset-return-deadline');
+  const limit=(st.hp<=10||st.food<=8)?32:((st.secToNight>300&&st.hp>14&&st.food>10)?64:44);
   if(st.homeDist!==null&&st.homeDist>limit&&st.activeNonSafe) reasons.push('home-distance-limit');
   if(st.dangerScore>=70&&!recoveryAllowed) reasons.push('danger-score');
-  if(st.stagnantSec>=45&&st.activeNonSafe&&st.homeDist>3.5) reasons.push('stagnation');
-  if(st.stagnantSec>=30&&st.returnActive&&st.homeDist>3.5) reasons.push('return-stagnation');
+  if(st.stagnantSec>=45&&st.activeNonSafe&&!st.insideHouse&&st.homeDist>4.5) reasons.push('stagnation');
+  if(st.stagnantSec>=30&&st.returnActive&&!st.insideHouse&&st.homeDist>4.5) reasons.push('return-stagnation');
   return [...new Set(reasons)];
 }
 function liveEmergencyState(){
@@ -1415,31 +2145,34 @@ function liveEmergencyState(){
   if(p){
     const m=autopilot.emergencyMonitor=autopilot.emergencyMonitor||{lastPos:null,lastMoveAt:now};
     if(!m.lastPos||Math.hypot(p.x-m.lastPos.x,p.z-m.lastPos.z)>0.5){ m.lastPos={x:p.x,z:p.z}; m.lastMoveAt=now; }
+    if(!activeNonSafe||isInsideHouse()){ m.lastPos={x:p.x,z:p.z}; m.lastMoveAt=now; }
   }
   const stagnantSec=autopilot.emergencyMonitor?Math.round((now-autopilot.emergencyMonitor.lastMoveAt)/1000):0;
   return {idleOnly:cfg.idleOnly,sleeping:!!bot.isSleeping,dead:bot.health<=0,hp:bot.health,food:bot.food,
     night:ti.night,secToNight:ti.secToNight,secToDawn:ti.secToDawn,homeDist,bedDist,homeEtaSec:ti.homeEtaSec,
     hostileDist:hostile&&p?hostile.position.distanceTo(p):999,hostileName:hostile?.name||null,
-    dangerScore:dg.score,dangerReasons:dg.reasons,activeNonSafe,recoveryActive,returnActive,stagnantSec,timeInfo:ti,dangerInfo:dg};
+    dangerScore:dg.score,dangerReasons:dg.reasons,activeNonSafe,recoveryActive,returnActive,stagnantSec,insideHouse:!!(autopilot.home&&isInsideHouse()),timeInfo:ti,dangerInfo:dg};
 }
 function returnInProgress(){
   const cur=autopilot.tasks.find(t=>t.id===autopilot.currentTaskId&&t.status==='running');
   return !!(autopilot.emergency?.active||(cur&&isSafeTask(cur)&&(cur.priority>=90||cur.skillName==='sleep'))||(autopilot.goal?.type==='home'&&autopilot.emergency));
 }
 async function scaffoldSelfEscape(reason='return-stagnation'){
+  if(noScaffold()) return false;
   if(autopilot.scaffoldBusy||Date.now()-(autopilot.lastScaffoldAt||0)<30000) return false;
   const item=bot.inventory.items().find(i=>['dirt','cobblestone','oak_planks','spruce_planks'].includes(i.name));
-  if(!item||!bot.entity?.position) return false;
+  if(!item||!bot.entity?.position||!bot.entity.onGround) return false;
   autopilot.scaffoldBusy=true; autopilot.lastScaffoldAt=Date.now();
   try{
     const before=bot.entity.position.clone();
     await bot.equip(item,'hand');
     bot.setControlState('jump',true);
-    await new Promise(r=>setTimeout(r,380));
+    await new Promise(r=>setTimeout(r,250));
     const bp=bot.entity.position.floored();
     const ref=bot.blockAt(bp.offset(0,-1,0));
-    if(ref&&ref.boundingBox==='block') await bot.placeBlock(ref,new Vec3(0,1,0));
-    await new Promise(r=>setTimeout(r,350));
+    if(ref&&ref.boundingBox==='block'){ await bot.placeBlock(ref,new Vec3(0,1,0)); registerScaffold(bp.x,bp.y,bp.z,mat.name,'chest-climb-pillar'); }
+    bot.setControlState('jump',false);
+    await new Promise(r=>setTimeout(r,300));
     apEvent('scaffold-escape',reason+' placed '+item.name+' y '+before.y.toFixed(1)+'->'+bot.entity.position.y.toFixed(1));
     autopilot.pathKey='';
     return bot.entity.position.y>before.y+0.5;
@@ -1461,7 +2194,7 @@ function emergencyController(source='planning'){
     }
     return null;
   }
-  const atHome=st.homeDist!==null&&st.homeDist<=3.5;
+  const atHome=!!st.insideHouse||(st.homeDist!==null&&st.homeDist<=4.5);
   const bedNear=st.bedDist!==null&&st.bedDist<=4.5;
   let action='return-home';
   if(st.night&&(atHome||bedNear)) action=autopilot.bed?'sleep':'shelter';
@@ -1482,7 +2215,7 @@ function emergencyController(source='planning'){
   }
   if(action==='return-home'&&reasons.includes('return-stagnation')&&Date.now()-(autopilot.lastReturnDetourAt||0)>20000&&autopilot.home&&bot.entity?.position){
     const p=bot.entity.position;
-    if(bot.inventory.items().some(i=>['dirt','cobblestone','oak_planks','spruce_planks'].includes(i.name))){
+    if(!noScaffold()&&bot.inventory.items().some(i=>['dirt','cobblestone','oak_planks','spruce_planks'].includes(i.name))){
       autopilot.lastReturnDetourAt=Date.now();
       scaffoldSelfEscape('return-stagnation').catch(()=>{});
     } else {
@@ -1537,12 +2270,16 @@ function runExecutionSelfTests(){
   check('hp-critical-away',emergencyReasonsForState({...base,hp:6}).includes('hp-critical'));
   check('food-critical-away',emergencyReasonsForState({...base,food:4}).includes('food-critical'));
   check('night-away',emergencyReasonsForState({...base,night:true,homeDist:20,bedDist:20}).includes('night-away-from-bed'));
-  check('sunset-deadline',emergencyReasonsForState({...base,secToNight:170,homeEtaSec:60}).includes('sunset-return-deadline'));
-  check('home-limit',emergencyReasonsForState({...base,homeDist:45}).includes('home-distance-limit'));
+  check('sunset-deadline',emergencyReasonsForState({...base,secToNight:100,homeEtaSec:60}).includes('sunset-return-deadline'));
+  check('home-limit',emergencyReasonsForState({...base,homeDist:65}).includes('home-distance-limit'));
+  check('healthy-daylight-home-50-ok',!emergencyReasonsForState({...base,homeDist:50}).includes('home-distance-limit'));
   check('stagnation',emergencyReasonsForState({...base,stagnantSec:45}).includes('stagnation'));
   check('return-stagnation',emergencyReasonsForState({...base,activeNonSafe:false,returnActive:true,stagnantSec:30}).includes('return-stagnation'));
   check('recovery-at-home-no-emergency',emergencyReasonsForState({...base,hp:6,food:4,homeDist:1,bedDist:1,dangerScore:75}).length===0);
   check('recovery-hunt-within-24-no-emergency',emergencyReasonsForState({...base,hp:8,food:4,homeDist:12,bedDist:12,dangerScore:60,recoveryActive:true}).length===0);
+  check('critical-food-hunt-allowed',criticalFoodRecoveryAllowed({night:false,hp:18,food:1,foodItems:0,hostileDist:22,secToNight:400,homeDist:3}));
+  check('critical-food-hunt-blocked-low-hp',!criticalFoodRecoveryAllowed({night:false,hp:4,food:1,foodItems:0,hostileDist:22,secToNight:400,homeDist:3}));
+  check('critical-food-hunt-blocked-night',!criticalFoodRecoveryAllowed({night:true,hp:18,food:1,foodItems:0,hostileDist:22,secToNight:0,homeDist:3}));
   check('classify-critical',classifyFailureReason('emergency:food-critical','hunt_food')==='critical');
   check('classify-material',classifyFailureReason('missing materials cobble=2','craft_tools')==='material');
   check('classify-unreachable',classifyFailureReason('prey unreachable','hunt_food')==='unreachable');
@@ -1551,21 +2288,37 @@ function runExecutionSelfTests(){
   check('timeout-retry-reduces-target',timeoutPlan.nextParams.count===2&&timeoutPlan.nextParams.searchRadius===16&&timeoutPlan.cooldownMs===240000,timeoutPlan);
   const materialPlan=retryPlanForFailure('craft_tools','missing materials cobble=2',{},{failures:1,now:1000});
   check('material-fallback-collect',materialPlan.fallbackAction==='gather_stone',materialPlan);
+  const woodMaterialPlan=retryPlanForFailure('craft_tools','missing materials cobble=0 planks=0',{},{failures:1,now:1000});
+  check('material-no-planks-fallback-wood',woodMaterialPlan.fallbackAction==='gather_wood',woodMaterialPlan);
   const nightPlan=retryPlanForFailure('hunt_food','night return',{},{failures:1,now:1000,night:true,secToDawn:500});
   check('night-cooldown-until-dawn',nightPlan.fallbackAction==='sleep'&&nightPlan.cooldownMs===560000,nightPlan);
+  check('hostile-cooldown-capped',retryPlanForFailure('gather_wood','emergency:hostile-low-hp',{},{failures:5,now:1000}).cooldownMs===300000);
+  check('no-chest-material-fallback',retryPlanForFailure('deposit_chest','no chest there',{},{failures:1,now:1000}).fallbackAction==='gather_wood');
+  const hp=housePlan({x:-69,y:70,z:-78}); check('house-plan-geometry',hp.minX===-72&&hp.maxX===-68&&hp.minZ===-78&&hp.maxZ===-74&&hp.floorY===69&&hp.roofY===73&&hp.door.x===-69&&hp.door.z===-74,hp);
+  check('house-required-cells',houseRequiredCells(hp).length===98,houseRequiredCells(hp).length);
   check('paused-expiry',isPausedExpired({status:'paused',pauseExpiresAt:1000},1000)&&isPausedExpired({status:'paused',pauseExpiresAt:999999},1000,'dawn'));
   return {ok:tests.every(t=>t.ok),tests};
 }
 
-function setupMovements(){
+let cachedMovements=null;
+function getMovements(){
+  if(cachedMovements) return cachedMovements;
   const movements=new Movements(bot);
   movements.canDig=false; movements.allowParkour=false; movements.allowSprinting=!cfg.idleOnly;
-  movements.maxDropDown=3; movements.digCost=1000; movements.placeCost=cfg.idleOnly?1000:1;
+  movements.maxDropDown=cfg.chunkDig?1:3; movements.digCost=1000; movements.placeCost=1000;
   movements.liquidCost=50; movements.entityCost=10; movements.canOpenDoors=!cfg.idleOnly;
   for(const n of ['lava','fire','cobweb','sweet_berry_bush']) if(bot.registry.blocksByName[n]) movements.blocksToAvoid.add(bot.registry.blocksByName[n].id);
   for(const b of Object.values(bot.registry.blocksByName)) if(b.name.endsWith('_leaves')||b.name.endsWith('_log')) movements.blocksCantBreak.add(b.id);
-  if(typeof autopilot!=='undefined' && autopilot.blacklist) movements.exclusionAreasStep.push((block)=>block?.position&&autopilot.blacklist.some(c=>Date.now()<c.until&&Math.abs(block.position.x-c.x)<=1&&Math.abs(block.position.z-c.z)<=1)?100:0);
-  movements.scaffoldingBlocks=cfg.idleOnly?[]:['dirt','cobblestone','spruce_planks','oak_planks'].map(n=>bot.registry.blocksByName[n]?.id).filter(x=>x!==undefined);
+  if(typeof autopilot!=='undefined' && autopilot.blacklist) movements.exclusionAreasStep.push((block)=>{ if(!block?.position) return 0; const bp=bot.entity.position; if(Math.hypot(block.position.x-bp.x,block.position.z-bp.z)<=2) return 0; return autopilot.blacklist.some(c=>Date.now()<c.until&&Math.abs(block.position.x-c.x)<=1&&Math.abs(block.position.z-c.z)<=1)?20:0; });
+  movements.scaffoldingBlocks=[];
+  cachedMovements=movements;
+  return movements;
+}
+function setupMovements(){
+  const movements=getMovements();
+  movements.allowSprinting=!cfg.idleOnly;
+  movements.maxDropDown=cfg.chunkDig?1:3;
+  movements.canOpenDoors=!cfg.idleOnly;
   bot.pathfinder.setMovements(movements);
 }
 // ===== Ground / fall check + A* planning on costmap =====
@@ -1585,16 +2338,19 @@ function dropAhead(dx,dz,dist=2){
   return {drop:p.y-g.y,ground:g,x:ax,z:az};
 }
 
-// 3D voxel standable cell: floor solid, feet+head passable, above-head checked
-function voxelCell(x,z,refY){
-  const top=Math.floor(refY)+3;
-  for(let y=top;y>=Math.floor(refY)-12;y--){
+// 3D voxel standable cells: floor solid, feet+head passable, above-head checked.
+// A column can contain several standable levels (under a table/roof and on top of it);
+// keep all of them so A* cannot invent a shortcut through the overhead block.
+function voxelCandidates(x,z,refY,rangeRefY=refY){
+  const out=[];
+  const top=Math.floor(Math.max(refY,rangeRefY))+3;
+  for(let y=top;y>=Math.floor(Math.min(refY,rangeRefY))-12;y--){
     const below=blockName(new Vec3(x,y-1,z));
     const feet=blockName(new Vec3(x,y,z));
     const head=blockName(new Vec3(x,y+1,z));
     const above=blockName(new Vec3(x,y+2,z));
-    if(below==='lava'||feet==='lava') return {x,y,z,cost:100,below,feet,head,above,standable:false};
-    if(feet==='water'&&(isSolid(below)||below==='water')) return {x,y,z,cost:35,below,feet,head,above,standable:true,water:true};
+    if(below==='lava'||feet==='lava'){ if(Math.abs(y-refY)<=1) out.push({x,y,z,cost:100,below,feet,head,above,standable:false}); continue; }
+    if(feet==='water'&&(isSolid(below)||below==='water')){ out.push({x,y,z,cost:35,below,feet,head,above,standable:true,water:true}); continue; }
     if(!isSolid(below)) continue;
     if(isSolid(feet)||isSolid(head)) continue;
     let cost=1;
@@ -1602,59 +2358,95 @@ function voxelCell(x,z,refY){
     else if(feet.endsWith('_leaves')) cost=45;
     else if(feet.endsWith('_log')||head.endsWith('_log')) cost=60;
     if(isSolid(above)) cost=Math.max(cost,25);
-    return {x,y,z,cost,below,feet,head,above,standable:true,ceiling:isSolid(above)};
+    out.push({x,y,z,cost,below,feet,head,above,standable:true,ceiling:isSolid(above)});
   }
-  return null;
+  return out;
 }
-function planAStar(target){
-  const p=bot.entity.position, base=p.floored(), R=16;
+function voxelCell(x,z,refY){
+  const candidates=voxelCandidates(x,z,refY);
+  if(!candidates.length) return null;
+  candidates.sort((a,b)=>Math.abs(a.y-refY)-Math.abs(b.y-refY)||b.y-a.y);
+  return candidates[0];
+}
+function planAStar(target,opts={}){
+  const planStartMs=Date.now(); recordOpt('planCall');
+  const p=bot.entity.position, base=p.floored();
+  const targetDist=Math.hypot(target.x-p.x,target.z-p.z);
+  const R=targetDist>12?16:Math.max(6,Math.min(16,Math.ceil(targetDist)+4));
   const gx=Math.max(base.x-R,Math.min(base.x+R,Math.floor(target.x)));
   const gz=Math.max(base.z-R,Math.min(base.z+R,Math.floor(target.z)));
-  const cells=new Map();
-  const hostiles=Object.values(bot.entities||{}).filter(e=>e&&e.position&&isThreat(e));
-  for(let dz=-R;dz<=R;dz++) for(let dx=-R;dx<=R;dx++){
-    const x=base.x+dx,z=base.z+dz,vc=voxelCell(x,z,p.y);
-    if(!vc) continue;
-    let cost=vc.cost;
-    const drop=p.y-vc.y;
-    if(drop>=3) cost=100; else if(drop>=2) cost=Math.max(cost,60);
-    for(const h of hostiles){ const d=Math.hypot(h.position.x-x,h.position.z-z); if(d<6) cost+=30*(1-d/6); }
-    if(autopilot.blacklist?.some(c=>Date.now()<c.until&&c.x===x&&c.z===z)) cost+=50;
-    cells.set(x+','+z,{x,y:vc.y,z,cost,feet:vc.feet,head:vc.head,ceiling:vc.ceiling});
+  const cache=autopilot.planColumnsCache;
+  let columns;
+  const targetY=Number.isFinite(target.y)?Math.floor(target.y):base.y;
+  if(cache&&Date.now()-cache.at<2500&&Math.abs(cache.baseX-base.x)<=2&&Math.abs(cache.baseY-base.y)<=2&&Math.abs(cache.baseZ-base.z)<=2&&cache.targetY===targetY&&(cache.R||16)>=R){
+    columns=cache.columns; recordOpt('planCacheHit');
+  } else {
+    columns=new Map();
+    const hostiles=Object.values(bot.entities||{}).filter(e=>e&&e.position&&isThreat(e));
+    for(let dz=-R;dz<=R;dz++) for(let dx=-R;dx<=R;dx++){
+      const x=base.x+dx,z=base.z+dz;
+      const nodes=[];
+      for(const vc of voxelCandidates(x,z,p.y,targetY)){
+        let cost=vc.cost;
+        for(const h of hostiles){ const d=Math.hypot(h.position.x-x,h.position.z-z); if(d<6) cost+=30*(1-d/6); }
+        if(autopilot.blacklist?.some(c=>Date.now()<c.until&&c.x===x&&c.z===z)&&Math.hypot(x-base.x,z-base.z)>2) cost+=50;
+        nodes.push({x,y:vc.y,z,cost,feet:vc.feet,head:vc.head,ceiling:vc.ceiling,standable:vc.standable});
+      }
+      if(nodes.length) columns.set(x+','+z,nodes);
+    }
+    autopilot.planColumnsCache={at:Date.now(),baseX:base.x,baseY:base.y,baseZ:base.z,targetY,R,columns};
   }
-  const start=cells.get(base.x+','+base.z), goal=cells.get(gx+','+gz);
-  if(!start||!goal) return null;
-  const open=[start], came=new Map(), gScore=new Map([[start.x+','+start.z,0]]);
-  const h=c=>Math.hypot(c.x-goal.x,c.z-goal.z);
+  const pick=(x,z,refY)=>{
+    const nodes=(columns.get(x+','+z)||[]).filter(n=>n.standable&&n.cost<100);
+    nodes.sort((a,b)=>Math.abs(a.y-refY)-Math.abs(b.y-refY)||b.y-a.y);
+    return nodes[0]||null;
+  };
+  const start=pick(base.x,base.z,p.y);
+  const goal=pick(gx,gz,Number.isFinite(target.y)?target.y:p.y);
+  if(!start||!goal){ recordOpt('planFail'); recordOptTime('planMs',Date.now()-planStartMs); return null; }
+  const key=c=>c.x+','+c.y+','+c.z;
+  const came=new Map(), gScore=new Map([[key(start),0]]);
+  const h=c=>Math.hypot(c.x-goal.x,c.z-goal.z)+Math.abs(c.y-goal.y)*0.5;
+  const heap=[{node:start,f:h(start)}];
+  const heapPush=item=>{ heap.push(item); let i=heap.length-1; while(i>0){ const parent=(i-1)>>1; if(heap[parent].f<=heap[i].f) break; [heap[parent],heap[i]]=[heap[i],heap[parent]]; i=parent; } };
+  const heapPop=()=>{ const top=heap[0],last=heap.pop(); if(heap.length){ heap[0]=last; let i=0; for(;;){ let smallest=i; const l=i*2+1,r=l+1; if(l<heap.length&&heap[l].f<heap[smallest].f) smallest=l; if(r<heap.length&&heap[r].f<heap[smallest].f) smallest=r; if(smallest===i) break; [heap[smallest],heap[i]]=[heap[i],heap[smallest]]; i=smallest; } } return top; };
   let guard=0;
-  while(open.length&&guard++<3000){
-    open.sort((a,b)=>(gScore.get(a.x+','+a.z)+h(a))-(gScore.get(b.x+','+b.z)+h(b)));
-    const cur=open.shift();
+  while(heap.length&&guard++<6000){
+    const cur=heapPop().node;
     if(cur===goal){
       const path=[]; let c=cur;
-      while(c){ path.unshift({x:c.x+0.5,y:c.y,z:c.z+0.5,cost:c.cost}); c=came.get(c.x+','+c.z); }
+      while(c){ path.unshift({x:c.x+0.5,y:c.y,z:c.z+0.5,cost:c.cost}); c=came.get(key(c)); }
       const avoided=path.filter(w=>w.cost>10).length;
-      // thin waypoints: keep direction changes and every 4th point for straight runs
       const thinned=path.filter((w,i)=>{
         if(i===0||i===path.length-1) return true;
         const a=path[i-1],b=path[i+1];
         const d1x=Math.sign(w.x-a.x),d1z=Math.sign(w.z-a.z),d2x=Math.sign(b.x-w.x),d2z=Math.sign(b.z-w.z);
         return d1x!==d2x||d1z!==d2z||w.y!==a.y||i%4===0;
       });
-      autopilot.plan={waypoints:thinned,rawLength:path.length,length:thinned.length,avoidedHighCost:avoided,at:Date.now(),target:{x:target.x,y:target.y,z:target.z}};
-      apEvent('plan',`A* len ${path.length} highCostCells ${avoided} to ${gx},${gz}`);
-      return autopilot.plan;
+      const result={waypoints:thinned,rawLength:path.length,length:thinned.length,avoidedHighCost:avoided,at:Date.now(),target:{x:target.x,y:target.y,z:target.z}};
+      if(!opts.quiet){ autopilot.plan=result; apEvent('plan',`A* len ${path.length} highCostCells ${avoided} to ${gx},${gz}`); }
+      recordOpt('planOk'); recordOptTime('planMs',Date.now()-planStartMs);
+      return result;
     }
     for(const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]]){
-      const nb=cells.get((cur.x+dx)+','+(cur.z+dz)); if(!nb||nb.cost>=100) continue;
-      if(nb.y-cur.y>1.01) continue; // voxel: climb at most 1 block
-      if(cur.y-nb.y>=3) continue; // voxel: drop at most 2
-      const ng=gScore.get(cur.x+','+cur.z)+Math.hypot(dx,dz)*(1+nb.cost/10)+Math.max(0,nb.y-cur.y-1)*20+Math.max(0,cur.y-nb.y-1)*10;
-      const k=nb.x+','+nb.z;
-      if(ng<(gScore.get(k)??Infinity)){ gScore.set(k,ng); came.set(k,cur); if(!open.includes(nb)) open.push(nb); }
+      for(const nb of columns.get((cur.x+dx)+','+(cur.z+dz))||[]){
+        if(!nb.standable||nb.cost>=100) continue;
+        if(nb.y-cur.y>1.01) continue;
+        if(cur.y-nb.y>=3) continue;
+        if(dx&&dz){
+          // Do not cut diagonally through a blocked corner.
+          const sideA=(columns.get((cur.x+dx)+','+cur.z)||[]).some(n=>n.standable&&n.cost<100&&Math.abs(n.y-cur.y)<=1.01);
+          const sideB=(columns.get(cur.x+','+(cur.z+dz))||[]).some(n=>n.standable&&n.cost<100&&Math.abs(n.y-cur.y)<=1.01);
+          if(!sideA||!sideB) continue;
+        }
+        const ng=gScore.get(key(cur))+Math.hypot(dx,dz)*(1+nb.cost/10)+Math.max(0,nb.y-cur.y)*2+Math.max(0,cur.y-nb.y-1)*5;
+        const k=key(nb);
+        if(ng<(gScore.get(k)??Infinity)){ gScore.set(k,ng); came.set(k,cur); heapPush({node:nb,f:ng+h(nb)}); }
+      }
     }
   }
-  apEvent('plan-failed',`no A* path to ${gx},${gz}`);
+  if(!opts.quiet) apEvent('plan-failed',`no A* path to ${gx},${gz}`);
+  recordOpt('planFail'); recordOptTime('planMs',Date.now()-planStartMs);
   return null;
 }
 
@@ -1681,11 +2473,13 @@ function needsJumpAhead(dx,dz){
 function directMoveToward(target,sprint=true){
   if(!target) return;
   const p=bot.entity.position;
-  // steer to a far thinned waypoint when a plan toward this target exists
+  // Follow the next planned waypoint; steering to a far waypoint cuts corners into walls/cliffs.
   let steer=target;
   const plan=autopilot.plan;
-  if(plan&&plan.waypoints&&plan.waypoints.length>2&&plan.target&&Math.hypot(plan.target.x-target.x,plan.target.z-target.z)<3){
-    const ahead=plan.waypoints.find(w=>Math.hypot(w.x-p.x,w.z-p.z)>=5);
+  if(plan&&plan.waypoints&&plan.waypoints.length>1&&plan.target&&Math.hypot(plan.target.x-target.x,plan.target.z-target.z)<3){
+    let nearest=0,nearestDist=Infinity;
+    plan.waypoints.forEach((w,i)=>{ const d=Math.hypot(w.x-p.x,w.z-p.z)+Math.abs(w.y-p.y)*0.5; if(d<nearestDist){ nearestDist=d; nearest=i; } });
+    const ahead=plan.waypoints.slice(nearest).find(w=>Math.hypot(w.x-p.x,w.z-p.z)>0.8)||plan.waypoints[plan.waypoints.length-1];
     if(ahead) steer=ahead;
   }
   autopilot.steerTarget={x:steer.x,y:steer.y,z:steer.z};
@@ -1696,7 +2490,7 @@ function directMoveToward(target,sprint=true){
     bot.setControlState('forward',false); bot.setControlState('sprint',false);
     bot.setControlState('sneak',true);
     bot.setControlState('left',true); bot.setControlState('right',false);
-    if(Date.now()-(autopilot.lastDropEventAt||0)>3000){ autopilot.lastDropEventAt=Date.now();
+    if(Date.now()-(autopilot.lastDropEventAt||0)>3000){ autopilot.lastDropEventAt=Date.now(); recordOpt('dropAvoid');
       apEvent('drop-avoid',`drop ${dropInfo.drop.toFixed(1)} at ${dropInfo.x},${dropInfo.z} ground ${dropInfo.ground?.name}`); }
     return;
   }
@@ -1722,10 +2516,10 @@ function directMoveToward(target,sprint=true){
   }
   if(wallAhead&&Date.now()>=autopilot.strafeUntil){
     autopilot.strafeUntil=Date.now()+600; autopilot.strafeDir=clearerDir;
-    if(Date.now()-(autopilot.lastReplanEventAt||0)>2500){ autopilot.lastReplanEventAt=Date.now(); autopilot.pathKey=null;
+    if(Date.now()-(autopilot.lastReplanEventAt||0)>8000){ autopilot.lastReplanEventAt=Date.now(); autopilot.pathKey=null; recordOpt('frontBlockedReplan');
       apEvent('front-blocked-replan','lookahead wall, strafe to clearer side'); }
   }
-  bot.setControlState('jump',!!(bot.entity.onGround&&(needsJumpAhead(dx,dz)||target.y>p.y+0.6)));
+  bot.setControlState('jump',!!(bot.entity.onGround && needsJumpAhead(dx,dz)));
   if(Date.now()<autopilot.strafeUntil){
     bot.setControlState('left',autopilot.strafeDir>0);
     bot.setControlState('right',autopilot.strafeDir<0);
@@ -1735,10 +2529,10 @@ function pathTo(target,range=1,force=false){
   const key=[Math.round(target.x),Math.round(target.y),Math.round(target.z),range].join(',');
   const moving=typeof bot.pathfinder.isMoving==='function' ? bot.pathfinder.isMoving() : false;
   if(!force && key===autopilot.pathKey && moving) return;
-  if(!force && key===autopilot.pathKey && Date.now()-autopilot.pathIssuedAt<2500) return;
+  if(!force && key===autopilot.pathKey && Date.now()-autopilot.pathIssuedAt<6000) return;
   try{ planAStar(target); }catch(e){ console.log('plan error',String(e.message||e)); }
   setupMovements();
-  autopilot.pathKey=key; autopilot.pathIssuedAt=Date.now(); autopilot.replanCount++;
+  autopilot.pathKey=key; autopilot.pathIssuedAt=Date.now(); autopilot.replanCount++; recordOpt('pathReplan');
   try{ bot.pathfinder.setGoal(new goals.GoalNear(target.x,target.y,target.z,range),false); }
   catch(e){ console.log('autopilot path error',String(e.message||e)); }
 }
@@ -1757,14 +2551,17 @@ async function autopilotTick(){
     }
     autopilot.lastPos=p.clone();
     if(cfg.idleOnly){
+      if(autopilot.manualBusy>0||Date.now()<(autopilot.manualHoldUntil||0)){ apAction('manual','paused for manual command'); return; }
       if(bot.isSleeping){ clearControls(); try{bot.pathfinder.stop();}catch(_){} apAction('idle-sleeping','sleeping in nearby bed'); return; }
       if(autopilot.idleSleepBusy || autopilot.idlePoppyBusy || autopilot.idleEating || autopilot.chatActionBusy) return;
+      if(cfg.chunkDig && autopilot.skills.some(sk=>sk.name==="chunk_dig"&&sk.status==="running")){ apAction("chunk-dig","async chunk_dig running; idle tick must not clear controls"); return; }
       if(cfg.idleSleep && autopilot.spawnedAt && Date.now()-autopilot.spawnedAt>5000 && isIdleSleepTime() && Date.now()>=(autopilot.manualWakeUntil||0) && Date.now()-(autopilot.lastIdleSleepAt||0)>=cfg.idleSleepRetryMs){
         apAction('idle-sleep','night; checking nearby bed');
         await processIdleSleep(false);
         return;
       }
       const goal=autopilot.goal||{type:'idle'};
+    if(['hunt','goto'].includes(goal.type)&&isInsideHouse()&&!autopilot.houseExitBusy&&Date.now()-(autopilot.houseExitAt||0)>10000){ autopilot.houseExitBusy=true; autopilot.houseExitAt=Date.now(); autopilot.manualBusy++; exitHouseIfInside(null).catch(e=>console.log('house exit fail',String(e.message||e))).finally(()=>{autopilot.houseExitBusy=false; autopilot.manualBusy=Math.max(0,autopilot.manualBusy-1);}); apAction('house-exit','leaving house for outdoor goal'); return; }
       if(goal.type==='goto' && goal.x!==undefined){
         const dist=Math.hypot(p.x-goal.x,p.z-goal.z);
         const range=goal.range??0.75;
@@ -1781,6 +2578,83 @@ async function autopilotTick(){
         }
         if(goal.deadline && Date.now()>goal.deadline){ const notify=goal.notify; stopChatMovement(); if(notify) chatReply(notify.channel,notify.username,'到着できませんでした。その場で待機します'); return; }
         if(cfg.idleEat && bot.food!==undefined && bot.food<=cfg.idleEatAt && Date.now()-(autopilot.lastIdleEatAt||0)>10000){ autopilot.idleEating=true; autopilot.lastIdleEatAt=Date.now(); clearControls(); try{bot.pathfinder.stop();}catch(_){} try{const r=await eatIdleFood(); apEvent('idle-eat',r.ok?`ate ${r.ate} food ${r.food}`:`failed ${r.error||'unknown'}`);}catch(e){apEvent('idle-eat',`failed ${String(e.message||e)}`);}finally{autopilot.idleEating=false; clearControls(); try{bot.pathfinder.stop();}catch(_){} autopilot.pathKey='';} return; }
+        // Water climb first: no horizontal goal movement until standing at the top.
+        if(goal.y>p.y+0.4){
+          const waters=bot.findBlocks({matching:b=>b&&b.name==="water",maxDistance:8,count:300})||[];
+          const cols=new Map();
+          for(const w of waters){ const k=w.x+","+w.z; if(!cols.has(k)) cols.set(k,[]); cols.get(k).push(w.y); }
+          let best=null;
+          for(const [k,ys] of cols){ const [x,z]=k.split(",").map(Number); const hd=Math.hypot(p.x-(x+0.5),p.z-(z+0.5)); const top=Math.max(...ys)+1; if(hd<3&&top>p.y+0.4&&ys.some(y=>Math.abs(y-p.y)<=4)&&(!best||hd<best.hd)) best={x,z,hd,top,ys}; }
+          if(best){
+            try{bot.pathfinder.stop();}catch(_){}
+            const inWater=blockName(p.floored())==="water"||blockName(p.floored().offset(0,1,0))==="water";
+            bot.setControlState("back",false); bot.setControlState("left",false); bot.setControlState("right",false); bot.setControlState("sprint",false); bot.setControlState("sneak",false);
+            if(p.y<best.top-0.85){
+              const cx=best.x+0.5,cz=best.z+0.5;
+              try{await bot.lookAt(new Vec3(cx,p.y+1.4,cz),true);}catch(_){}
+              bot.setControlState("forward",best.hd>0.22);
+              bot.setControlState("jump",inWater);
+              apAction('idle-water-climb','climb-first y='+p.y.toFixed(2)+' top='+best.top);
+              return;
+            }
+            if(!(bot.entity.onGround&&p.y>=best.top-0.25)){
+              const exits=[];
+              for(const [dx,dz] of [[-1,0],[0,1],[1,0],[0,-1]]){
+                const ex=best.x+dx,ez=best.z+dz;
+                const floor=bot.blockAt(new Vec3(ex,best.top-1,ez));
+                if(floor&&floor.boundingBox==="block"&&blockName(new Vec3(ex,best.top,ez))==="air"&&blockName(new Vec3(ex,best.top+1,ez))==="air") exits.push({x:ex+0.5,z:ez+0.5,hd:Math.hypot(p.x-(ex+0.5),p.z-(ez+0.5))});
+              }
+              exits.sort((a,b)=>a.hd-b.hd);
+              const exit=exits[0]||{x:best.x+0.5,z:best.z+0.5};
+              try{await bot.lookAt(new Vec3(exit.x,best.top+1.2,exit.z),true);}catch(_){}
+              bot.setControlState("forward",true);
+              bot.setControlState("jump",inWater||bot.entity.onGround);
+              apAction('idle-water-exit','exit-first y='+p.y.toFixed(2)+' top='+best.top);
+              return;
+            }
+          }
+        }
+        // Ladder climb: pathfinder/direct steering to a point directly above spins and slips.
+        // Center on the ladder cell and keep moving into its support wall.
+        if(goal.y>p.y+1){
+          const base=p.floored();
+          let ladder=null;
+          for(const off of [[0,0,0],[0,1,0],[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[1,1,0],[-1,1,0],[0,1,1],[0,1,-1]]){
+            const b=bot.blockAt(base.offset(off[0],off[1],off[2]));
+            if(b&&b.name==='ladder'){ ladder=b; break; }
+          }
+          if(ladder){
+            const center=ladder.position.offset(0.5,0,0.5);
+            const hd=Math.hypot(p.x-center.x,p.z-center.z);
+            if(hd<1.35){
+              try{bot.pathfinder.stop();}catch(_){}
+              let facing=null; try{facing=ladder.getProperties()?.facing;}catch(_){}
+              const outward={north:[0,-1],south:[0,1],west:[-1,0],east:[1,0]}[facing]||[0,0];
+              const intoX=-outward[0], intoZ=-outward[1];
+              const now=Date.now();
+              if(!autopilot.ladderClimb){
+                autopilot.ladderClimb={at:now,y:p.y,jump:true};
+              } else if(p.y>autopilot.ladderClimb.y+0.5){
+                autopilot.ladderClimb.at=now; autopilot.ladderClimb.y=p.y;
+              } else if(now-autopilot.ladderClimb.at>1200){
+                // No rise (or slipping): jump into/while on the ladder.
+                autopilot.ladderClimb.jump=true; autopilot.ladderClimb.at=now; autopilot.ladderClimb.y=p.y;
+              }
+              if(bot.entity.onGround) autopilot.ladderClimb.jump=true;
+              const look=new Vec3(center.x+intoX*0.45,p.y+1.65,center.z+intoZ*0.45);
+              try{await bot.lookAt(look,true);}catch(_){}
+              bot.setControlState('back',false);
+              bot.setControlState('left',false);
+              bot.setControlState('right',false);
+              bot.setControlState('sprint',false);
+              bot.setControlState('sneak',false);
+              bot.setControlState('jump',!!autopilot.ladderClimb.jump);
+              bot.setControlState('forward',true);
+              apAction('idle-ladder-climb',`ladder ${ladder.position.x},${ladder.position.y},${ladder.position.z} facing=${facing} centerDist=${hd.toFixed(2)} jump=${!!autopilot.ladderClimb.jump} y=${p.y.toFixed(2)} goalY=${goal.y}`);
+              return;
+            }
+          }
+        }
         pathTo(goal,range);
         if(dist<6 || Date.now()-autopilot.lastMoveAt>1800) directMoveToward(goal,false);
         apAction('idle-only-goto',`path to ${goal.x},${goal.y},${goal.z} dist ${dist.toFixed(1)}`);
@@ -1843,11 +2717,19 @@ async function autopilotTick(){
       directMoveToward(dest,true); bot.setControlState('jump',true);
       apAction('flee-lava','jump away from lava'); return;
     }
+    if(isInsideHouse()&&!autopilot.houseExitBusy&&p.z<housePlan().maxZ-0.5&&Date.now()-(autopilot.lastDoorCloseAt||0)>3000){
+      autopilot.lastDoorCloseAt=Date.now();
+      const planD=housePlan(); const db=bot.blockAt(new Vec3(planD.door.x,planD.door.y,planD.door.z));
+      let open=false; try{ open=db&&db.getProperties()?.open===true; }catch(_){}
+      if(db&&db.name.endsWith('_door')&&open&&p.distanceTo(db.position.offset(0.5,0.5,0.5))<=4){
+        try{ await bot.lookAt(db.position.offset(0.5,0.5,0.5),true); await bot.activateBlock(db); apEvent('door-close','inside house'); }catch(_){}
+      }
+    }
     // Safety: hostile close (except explicit fight goal)
     const hostile=nearestThreat();
     const hostileDist=hostile?hostile.position.distanceTo(p):999;
     const atHome1=autopilot.home&&p.distanceTo(new Vec3(autopilot.home.x,autopilot.home.y,autopilot.home.z))<4;
-    if(hostile && hostileDist<=8 && goal.type!=='fight' && !(atHome1&&hostileDist>6)){
+    if(hostile && hostileDist<=8 && goal.type!=='fight' && !isInsideHouse() && !(atHome1&&hostileDist>6) && !(nearDoorEntry()&&(hostileDist>3.5||goal.type==='home'))){
       try{bot.pathfinder.stop();}catch(_){}
       const fd=fleeDirection(hostile);
       directMoveToward(fd.dest,true);
@@ -1874,13 +2756,65 @@ async function autopilotTick(){
       const shelterMats=['dirt','cobblestone','oak_planks','dark_oak_planks','birch_planks','spruce_planks'];
       const canSeal=shelterMats.some(m=>itemCount(m)>=5);
       const shelterHere=canSeal&&(homeDist>72||(homeDist>20&&(bot.health<=6||bot.food<=4)));
-      if(homeDist>3&&!shelterHere){ pathTo(autopilot.home,1); if(Date.now()-autopilot.lastMoveAt>1800) directMoveToward(autopilot.home,true); apAction('return-home',canSeal?'night return home':'night return home: no shelter materials'); return; }
+      const bedDistNow=autopilot.bed?Math.hypot(p.x-autopilot.bed.x,p.z-autopilot.bed.z):999;
+      const plan=housePlan(); const inside=isInsideHouse();
+      const bedReachable=autopilot.bed&&bedDistNow<=4.5&&Math.abs(p.y-autopilot.bed.y)<=1.5&&(inside||homeDist<=3.5);
+      if((homeDist>3||bedDistNow>1.8||(autopilot.bed&&p.y<autopilot.bed.y-1.5))&&!shelterHere&&!bedReachable){
+        // Never path to the bed cell itself (occupied -> A* fails, bot climbs walls).
+        // Route: door-front (south) -> door -> interior centre, then sleep.
+        let dest={x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ+2.5};
+        if(inside) dest={x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ-1.5};
+        else if(p.z>plan.maxZ+0.5&&Math.abs(p.x-(plan.door.x+0.35))<1.2) dest=p.z>plan.maxZ+1.2?{x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ+0.5}:{x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ-1.5};
+        else if(p.y<plan.door.y-1&&homeDist<=24) dest={x:plan.door.x+0.35,y:plan.door.y-3,z:plan.maxZ+5.5};
+        else if(homeDist>16) dest=autopilot.home;
+        const doorB=bot.blockAt(new Vec3(plan.door.x,plan.door.y,plan.door.z));
+        let doorOpen=false; try{ doorOpen=doorB&&doorB.getProperties()?.open===true; }catch(_){}
+        if(!inside&&doorB&&doorB.name.endsWith('_door')&&!doorOpen&&bot.entity.position.distanceTo(doorB.position.offset(0.5,0.5,0.5))<=3&&Date.now()-(autopilot.lastDoorOpenAt||0)>3000){
+          autopilot.lastDoorOpenAt=Date.now();
+          try{ await bot.lookAt(doorB.position.offset(0.5,0.5,0.5),true); await bot.activateBlock(doorB); apEvent('door-open','night return'); }catch(_){}
+        }
+        if(inside) directMoveToward(dest,false);
+        else if(dest.z<plan.maxZ&&bot.entity.position.distanceTo(new Vec3(plan.door.x+0.35,plan.door.y,plan.maxZ+0.5))<=3.5) directMoveToward(dest,false);
+        else pathTo(dest,0.7);
+        if(!noScaffold()&&autopilot.bed&&p.y<autopilot.bed.y-1.5&&bedDistNow<=6&&Date.now()-(autopilot.lastScaffoldAt||0)>10000) scaffoldSelfEscape('below-bed').catch(()=>{});
+        else if(Date.now()-autopilot.lastMoveAt>1800) directMoveToward(dest,true);
+        apAction('return-home',`night return to bed dist ${bedDistNow.toFixed(1)} y ${p.y.toFixed(1)}`); return;
+      }
+      if(inside&&Date.now()-(autopilot.lastDoorCloseAt||0)>5000){
+        autopilot.lastDoorCloseAt=Date.now();
+        const db=bot.blockAt(new Vec3(plan.door.x,plan.door.y,plan.door.z));
+        let open=false; try{ open=db&&db.getProperties()?.open===true; }catch(_){}
+        if(db&&db.name.endsWith('_door')&&open&&bot.entity.position.distanceTo(db.position.offset(0.5,0.5,0.5))<=4){
+          try{ await bot.lookAt(db.position.offset(0.5,0.5,0.5),true); await bot.activateBlock(db); apEvent('door-close','night inside house'); }catch(_){}
+        } else if(db&&!db.name.endsWith('_door')&&!isHouseSolid(db.name)){
+          const sealMat=['dirt','cobblestone','oak_planks','birch_planks','spruce_planks'].find(m=>itemCount(m)>=2);
+          if(sealMat){ let sealed=0; for(const yy of [plan.door.y,plan.door.y+1]){ try{ const r=await placeItemAt(sealMat,plan.door.x,yy,plan.door.z,'doorway-seal'); if(r.ok) sealed++; }catch(_){} } if(sealed) apEvent('doorway-seal',sealMat+' x'+sealed+' (door missing)'); }
+        }
+      }
+      if(autopilot.sleepWaitTarget&&inside&&Date.now()-autopilot.lastSleepAt<=8000){
+        const wt=autopilot.sleepWaitTarget;
+        if(Math.hypot(p.x-wt.x,p.z-wt.z)>0.45){ directMoveToward(wt,false); apAction("home","sleep blocked: move to farthest interior cell"); return; }
+        clearControls(); apAction("home","sleep blocked: wait farthest interior cell"); return;
+      }
       if(autopilot.bed && Date.now()-autopilot.lastSleepAt>8000){
         autopilot.lastSleepAt=Date.now();
         const bedBlock=bot.blockAt(new Vec3(autopilot.bed.x,autopilot.bed.y,autopilot.bed.z));
         if(bedBlock && bedBlock.name.endsWith('_bed')){
-          try{ clearControls(); await bot.sleep(bedBlock); apAction('sleeping','sleep in bed'); return; }
-          catch(e){ apAction('home',`sleep failed ${String(e.message||e)}`); }
+          try{ clearControls(); autopilot.sleepWaitTarget=null; await bot.sleep(bedBlock); apAction('sleeping','sleep in bed'); return; }
+          catch(e){ apAction('home',`sleep failed ${String(e.message||e)}`); const plan2=housePlan();
+          if(isInsideHouse()){
+            autopilot.lastSleepAt=Date.now()+12000;
+            const cells=[];
+            for(let cx=plan2.minX+1;cx<plan2.maxX;cx++) for(let cz=plan2.minZ+1;cz<plan2.maxZ;cz++){
+              const feet=blockName(new Vec3(cx,plan2.door.y,cz));
+              if(!['air','cave_air'].includes(feet)) continue;
+              const hd2=hostile?Math.hypot(cx+0.5-hostile.position.x,cz+0.5-hostile.position.z):99;
+              cells.push({x:cx+0.5,y:plan2.door.y,z:cz+0.5,hd:hd2});
+            }
+            cells.sort((a,b)=>b.hd-a.hd);
+            autopilot.sleepWaitTarget=cells.length?cells[0]:null;
+            if(cells.length&&Math.hypot(p.x-cells[0].x,p.z-cells[0].z)>0.6) directMoveToward(cells[0],false); else clearControls();
+          } else pathTo({x:plan2.door.x+0.35,y:plan2.door.y,z:plan2.maxZ+2.5},0.7); }
         }
       }
       // seal a dirt/plank shelter around us at night (no bed yet)
@@ -1891,7 +2825,7 @@ async function autopilotTick(){
         let placed=0;
         for(const [ox,oy,oz] of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[1,1,0],[-1,1,0],[0,1,1],[0,1,-1],[0,2,0]]){
           const mat=mats.find(m=>itemCount(m)>0); if(!mat) break;
-          try{ await placeItemAt(mat,bx+ox,by+oy,bz+oz); placed++; }catch(_){}
+          try{ await placeItemAt(mat,bx+ox,by+oy,bz+oz,'shelter-seal'); placed++; }catch(_){}
         }
         if(placed) apEvent('shelter-seal',`placed ${placed} blocks at ${bx},${by},${bz}`);
       }
@@ -1899,7 +2833,7 @@ async function autopilotTick(){
     }
     // Stuck / loop detection for movement goals
     const movementGoal=['goto','home','hunt','follow'].includes(goal.type);
-    if(movementGoal && Date.now()-autopilot.lastMoveAt>2200){
+    if(movementGoal && !isInsideHouse() && Date.now()-autopilot.lastMoveAt>2200){
       autopilot.lastMoveAt=Date.now();
       autopilot.strafeDir*=-1; autopilot.strafeUntil=Date.now()+800;
       apAction('stuck','clearHead + dig ahead + strafe');
@@ -1928,27 +2862,51 @@ async function autopilotTick(){
         apAction('loop-escape','detour waypoint');
       }
     }
+    if(isInsideHouse()&&autopilot.exploreTarget&&['home','goto','hunt'].includes(goal.type)){ autopilot.exploreTarget=null; autopilot.exploreUntil=0; autopilot.pathKey=''; }
     if(autopilot.exploreTarget && Date.now()<autopilot.exploreUntil && ['hunt','follow','home','goto'].includes(goal.type)){
       const detourDist=Math.hypot(p.x-autopilot.exploreTarget.x,p.z-autopilot.exploreTarget.z);
       if(detourDist<=2){ autopilot.exploreTarget=null; autopilot.exploreUntil=0; autopilot.pathKey=''; }
-      else { pathTo(autopilot.exploreTarget,2); if(detourDist<8||Date.now()-autopilot.lastMoveAt>1200) directMoveToward(autopilot.exploreTarget,false); apAction('detour',`${goal.type} detour dist ${detourDist.toFixed(1)}`); return; }
+      else { pathTo(autopilot.exploreTarget,2); if(detourDist<2.5||Date.now()-autopilot.lastMoveAt>4000) directMoveToward(autopilot.exploreTarget,false); apAction('detour',`${goal.type} detour dist ${detourDist.toFixed(1)}`); return; }
     }
-    const doorBlock=bot.findBlock({matching:b=>b.name.endsWith('_door'),maxDistance:2});
-    if(doorBlock){ const st=doorBlock.getProperties(); if(st&&st.open===false&&st.half==='lower'){ try{ await bot.activateBlock(doorBlock); apEvent('door-open',`${doorBlock.position}`); }catch(_){} } }
+    if(['hunt','goto'].includes(goal.type)&&isInsideHouse()){
+      if(!autopilot.houseExitBusy&&Date.now()-(autopilot.houseExitAt||0)>10000){
+        autopilot.houseExitBusy=true; autopilot.houseExitAt=Date.now(); autopilot.manualBusy++;
+        exitHouseIfInside(null).catch(e=>console.log('house exit fail',String(e.message||e))).finally(()=>{autopilot.houseExitBusy=false; autopilot.manualBusy=Math.max(0,autopilot.manualBusy-1);});
+      }
+      clearControls(); try{bot.pathfinder.stop();}catch(_){}
+      apAction('house-exit-wait','inside house: exit or wait, never path through walls'); return;
+    }
+    const doorBlock=bot.findBlock({matching:b=>b.name.endsWith('_door'),maxDistance:goal.type==='home'?5:2});
+    if(doorBlock&&!isInsideHouse()&&p.z>housePlan().maxZ-1){ const st=doorBlock.getProperties(); if(st&&st.open===false&&st.half==='lower'){ try{ await bot.activateBlock(doorBlock); apEvent('door-open',`${doorBlock.position}`); }catch(_){} } }
     switch(goal.type){
       case 'idle': clearControls(); try{bot.pathfinder.stop();}catch(_){} apAction('idle','idle'); return;
       case 'skill': apAction('skill',`async skill ${goal.skill||''} running`); return;
       case 'eat': apAction('eat','eat skill running'); return;
       case 'goto': case 'home': {
-        const dest=goal.type==='home'?(autopilot.home||goal):goal;
+        let dest=goal.type==='home'?(autopilot.home||goal):goal;
+        if(goal.type==='home'&&autopilot.home){
+          const plan=housePlan();
+          if(isInsideHouse()) dest={x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ-1.5};
+          else if(p.z>plan.maxZ+0.5&&Math.hypot(p.x-autopilot.home.x,p.z-autopilot.home.z)<=11){
+            const staging={x:plan.door.x+0.35,y:plan.door.y-3,z:plan.maxZ+5.5};
+            if(p.y<plan.door.y-1&&Math.hypot(p.x-staging.x,p.z-staging.z)>1.2) dest=staging;
+            else if(p.y<plan.door.y-1) dest={x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ+1.5};
+            else dest=Math.abs(p.x-(plan.door.x+0.35))>0.45?{x:plan.door.x+0.35,y:p.y,z:(p.z>plan.maxZ+2.2?plan.maxZ+5.5:p.z)}:(p.z>plan.maxZ+2.2?{x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ+1.5}:(p.z>plan.maxZ+1.2?{x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ+0.5}:{x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ-1.5}));
+          }
+          else if(p.y<plan.door.y-1&&Math.hypot(p.x-autopilot.home.x,p.z-autopilot.home.z)<=24) dest={x:plan.door.x+0.35,y:plan.door.y-3,z:plan.maxZ+5.5};
+          else if(Math.hypot(p.x-autopilot.home.x,p.z-autopilot.home.z)<=20) dest={x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ+2.5};
+        }
         if(dest.x===undefined){ apAction('idle','no destination'); return; }
         const dist=Math.hypot(p.x-dest.x,p.z-dest.z);
-        if(dist<=(goal.type==='home'?3:(goal.range??1.5)) && Math.abs(p.y-dest.y)<4){
+        if((goal.type!=='home'||isInsideHouse()) && dist<=(goal.type==='home'?3:(goal.range??1.5)) && Math.abs(p.y-dest.y)<4){
           clearControls(); try{bot.pathfinder.stop();}catch(_){}
           apAction('arrived',`arrived ${dest.x},${dest.y},${dest.z}`); apEvent('arrived',`${dest.x},${dest.y},${dest.z}`); completeCurrentTask('arrived'); return;
         }
-        pathTo(dest,goal.type==='home'?2:(goal.range??1));
-        if(dist<6||Date.now()-autopilot.lastMoveAt>1800) directMoveToward(dest,dist>4);
+        const plan2=housePlan();
+        const nearDoorSouth=goal.type==='home'&&autopilot.home&&p.z>plan2.maxZ+0.5&&Math.hypot(p.x-autopilot.home.x,p.z-autopilot.home.z)<=11;
+        const alignedEntry=nearDoorSouth&&Math.abs(p.x-(plan2.door.x+0.35))<=0.45&&(p.y>=plan2.door.y-3||p.z>plan2.maxZ+4.5);
+        if(alignedEntry){ autopilot.exploreTarget=null; autopilot.exploreUntil=0; directMoveToward(dest,true); }
+        else { pathTo(dest,goal.type==='home'?2:(goal.range??1)); if(dist<2.5||Date.now()-autopilot.lastMoveAt>4000) directMoveToward(dest,dist>4); }
         apAction(goal.type,`path to ${dest.x},${dest.y},${dest.z} dist ${dist.toFixed(1)}`); return;
       }
       case 'follow': {
@@ -1960,9 +2918,9 @@ async function autopilotTick(){
       case 'hunt': {
         const huntTi=timeInfo(); const huntHomeDist=autopilot.home?Math.hypot(p.x-autopilot.home.x,p.z-autopilot.home.z):0;
         const huntHostile=nearestThreat(); const huntHostileDist=huntHostile?huntHostile.position.distanceTo(p):999;
-        const recoveryHunt=!!goal.recovery&&!huntTi.night&&huntHostileDist>16&&huntHomeDist<=24;
-        const huntLimit=recoveryHunt?24:((bot.health<=10||bot.food<=8)?32:44);
-        if(autopilot.home&&(huntTi.night||huntTi.shouldHeadHome||(!recoveryHunt&&(bot.health<=6||bot.food<=4))||huntHomeDist>huntLimit)){
+        const recoveryHunt=!!goal.recovery&&(bot.health<=10||bot.food<=8)&&!huntTi.night&&huntHostileDist>16&&huntHomeDist<=24;
+        const huntLimit=Math.min(recoveryHunt?20:((bot.health<=10||bot.food<=12)?20:((bot.health>14&&bot.food>14)?40:32)),goal.searchRadius||24,goal.maxDistance||(goal.nearHomeOnly===false?40:16));
+        const huntHasWeapon=!!(itemCount('wooden_sword')||itemCount('stone_sword')||itemCount('iron_sword')||itemCount('wooden_axe')||itemCount('stone_axe')||itemCount('iron_axe')); if(autopilot.home&&(huntTi.night||huntTi.shouldHeadHome||(!recoveryHunt&&(bot.health<=6||bot.food<=4))||huntHomeDist>huntLimit||(huntHostileDist<=12&&(!huntHasWeapon||bot.health<20))||(huntHostile?.name==='skeleton'&&huntHostileDist<=16&&!huntHasWeapon))){
           emergencyController('hunt-safety');
           if(!autopilot.emergency) forceReturnHome(huntTi.night?'night-return':(huntTi.shouldHeadHome?'head-home-before-night':'hunt-safety-return'));
           pathTo(autopilot.home,1); if(Date.now()-autopilot.lastMoveAt>1800) directMoveToward(autopilot.home,true);
@@ -1972,7 +2930,12 @@ async function autopilotTick(){
         const names=new Set(goal.names||['sheep','pig','cow','chicken']);
         if(!autopilot.equippedForHunt){ autopilot.equippedForHunt=true; equipBest().catch(()=>{}); }
         autopilot.huntIgnore=autopilot.huntIgnore||{};
-        const preyRadius=Math.min(huntLimit,goal.searchRadius||huntLimit); const prey=nearestEntity(e=>names.has(e.name)&&e.position.distanceTo(p)<=48&&(!autopilot.home||Math.hypot(e.position.x-autopilot.home.x,e.position.z-autopilot.home.z)<=preyRadius)&&!(autopilot.huntIgnore[e.id]>Date.now()));
+        const preyRadius=Math.min(huntLimit,goal.searchRadius||huntLimit); const prey=nearestEntity(e=>names.has(e.name)&&e.position.distanceTo(p)<=48&&(!autopilot.home||(Math.hypot(e.position.x-autopilot.home.x,e.position.z-autopilot.home.z)<=preyRadius&&e.position.x<=autopilot.home.x+4&&e.position.z>=autopilot.home.z-6&&e.position.y>=autopilot.home.y-3))&&!(autopilot.huntIgnore[e.id]>Date.now()));
+        const visiblePrey=prey||nearestEntity(e=>names.has(e.name)&&e.position.distanceTo(p)<=48&&!(autopilot.huntIgnore[e.id]>Date.now()));
+        if(visiblePrey){
+          autopilot.lastPreyPos=visiblePrey.position.clone();
+          autopilot.memory.sheepSpots=[...(autopilot.memory.sheepSpots||[]).filter(x=>Math.hypot(x.x-visiblePrey.position.x,x.z-visiblePrey.position.z)>8),{name:visiblePrey.name,x:Math.round(visiblePrey.position.x),y:Math.round(visiblePrey.position.y),z:Math.round(visiblePrey.position.z),t:Date.now()}].slice(-12);
+        }
         if(prey){
           autopilot.huntExploreStartedAt=Date.now();
           const dist=prey.position.distanceTo(p);
@@ -2038,7 +3001,7 @@ async function autopilotTick(){
             directMoveToward(clampHomeTarget({x:p.x+Math.cos(ang)*10,y:p.y,z:p.z+Math.sin(ang)*10},huntLimit),false);
             apAction('hunt',`hazard detour prey ${prey.name} dist ${dist.toFixed(1)}`); return;
           } else {
-            directMoveToward({x:tx,y:prey.position.y,z:tz},dist>4&&bot.food>8&&bot.health>10);
+            directMoveToward({x:tx,y:prey.position.y,z:tz},dist>4&&bot.food>12&&bot.health>10);
           }
           apAction('hunt',`chase ${prey.name} dist ${dist.toFixed(1)} stuck ${autopilot.huntStuck||0}`); return;
         }
@@ -2048,7 +3011,7 @@ async function autopilotTick(){
           if(Date.now()-autopilot.dropSince>3000){ autopilot.dropIgnoreUntil=Date.now()+60000; autopilot.dropSince=null; apEvent('drop-ignore','unreachable drop ignored 60s'); }
           else { autopilot.huntExploreStartedAt=Date.now(); directMoveToward(drop.position,bot.food>8); apAction('hunt','pickup drop direct'); return; }
         }
-        const noPreyLimitMs=(bot.health<=10||bot.food<=8)?75000:120000;
+        const noPreyLimitMs=(bot.health<=10||bot.food<=8)?30000:45000;
         if(Date.now()-(autopilot.huntExploreStartedAt||Date.now())>noPreyLimitMs){
           const curTask=autopilot.tasks.find(t=>t.id===autopilot.currentTaskId);
           apEvent('hunt-explore-timeout',`no prey ${Math.round(noPreyLimitMs/1000)}s homeDist ${huntHomeDist.toFixed(1)}`);
@@ -2057,8 +3020,15 @@ async function autopilotTick(){
           forceReturnHome('timeout-return');
           pathTo(autopilot.home,1); apAction('return-home','hunt explore timeout; return home'); return;
         }
-        // lost prey: search around last position, never stand still
-        const center=autopilot.lastPreyPos||autopilot.home||p;
+        // lost prey: search around last/visible prey position, never stand still
+        const remembered=(autopilot.memory.sheepSpots||[]).slice().sort((a,b)=>b.t-a.t).find(q=>autopilot.home&&Math.hypot(q.x-autopilot.home.x,q.z-autopilot.home.z)<=40); const center=autopilot.lastPreyPos||(remembered?{x:remembered.x,y:remembered.y,z:remembered.z}:null)||autopilot.home||p;
+        if(visiblePrey&&!prey&&autopilot.home&&Math.hypot(visiblePrey.position.x-autopilot.home.x,visiblePrey.position.z-autopilot.home.z)<=huntLimit+8){
+          const target=clampHomeTarget({x:visiblePrey.position.x,y:visiblePrey.position.y,z:visiblePrey.position.z},huntLimit);
+          autopilot.exploreTarget=target; autopilot.exploreUntil=Date.now()+25000;
+          directMoveToward(target,false);
+          apAction('hunt-explore',`visible prey outside radius: head toward ${visiblePrey.name} ${Math.round(visiblePrey.position.x)},${Math.round(visiblePrey.position.z)} limit ${huntLimit}`);
+          return;
+        }
         if(!autopilot.exploreTarget||Date.now()>autopilot.exploreUntil||Math.hypot(p.x-autopilot.exploreTarget.x,p.z-autopilot.exploreTarget.z)<3){
           // choose open ground (plains) over dense forest: score 8 directions
           let best=null;
@@ -2066,7 +3036,7 @@ async function autopilotTick(){
           for(let k=0;k<8;k++){
             const ang=autopilot.exploreAngle+0.8+k*0.785;
             if(autopilot.home&&avoidSectors.some(x=>Math.abs(((ang-x.angle+Math.PI*3)%(Math.PI*2))-Math.PI)<0.7)) continue;
-            const ex=center.x+Math.cos(ang)*40, ez=center.z+Math.sin(ang)*40;
+            const ex=center.x+Math.cos(ang)*16, ez=center.z+Math.sin(ang)*16;
             const vc=voxelCell(Math.floor(ex),Math.floor(ez),p.y);
             if(!vc||vc.water) continue;
             let leaves=0,logs=0,grass=0;
@@ -2078,12 +3048,12 @@ async function autopilotTick(){
               else if(b.name==="grass_block") grass++;
               else if(b.name==="water") leaves+=3;
             }
-            const score=grass*3-leaves*2-logs*4-(vc.cost||0);
+            let score=grass*3-leaves*2-logs*4-(vc.cost||0); if(autopilot.home){ if(ex>autopilot.home.x+3) score-=25; if(ex<autopilot.home.x-3) score+=12; if(ez>autopilot.home.z+4) score+=6; if(vc.y!==undefined&&vc.y<autopilot.home.y-4) score-=20; }
             if(!best||score>best.score) best={ang,ex,ez,score};
           }
           if(best){ autopilot.exploreAngle=best.ang; }
-          let ex=best?best.ex:center.x+Math.cos(autopilot.exploreAngle+=0.8)*40;
-          let ez=best?best.ez:center.z+Math.sin(autopilot.exploreAngle)*40;
+          let ex=best?best.ex:center.x+Math.cos(autopilot.exploreAngle+=0.8)*16;
+          let ez=best?best.ez:center.z+Math.sin(autopilot.exploreAngle)*16;
           if(autopilot.home){
             let maxR=Math.min(huntLimit,goal.searchRadius||huntLimit); if(timeInfo().secToNight<240) maxR=Math.min(maxR,32);
             const dxh=ex-autopilot.home.x, dzh=ez-autopilot.home.z, dh=Math.hypot(dxh,dzh);
@@ -2093,7 +3063,7 @@ async function autopilotTick(){
           autopilot.exploreTarget={x:ex,y:p.y,z:ez};
           autopilot.exploreUntil=Date.now()+25000; autopilot.pathKey='';
         }
-        autopilot.exploreTarget=clampHomeTarget(autopilot.exploreTarget,huntLimit);
+        autopilot.exploreTarget=clampHomeTarget(autopilot.exploreTarget,huntLimit); if(autopilot.home){autopilot.exploreTarget.x=Math.min(autopilot.exploreTarget.x,autopilot.home.x+4); autopilot.exploreTarget.z=Math.max(autopilot.exploreTarget.z,autopilot.home.z-6);}
         directMoveToward(autopilot.exploreTarget,false);
         apAction('hunt-explore',`search prey around last pos radius ${huntLimit} noPreySec ${Math.round((Date.now()-autopilot.huntExploreStartedAt)/1000)}`); return;
       }
@@ -2114,6 +3084,7 @@ function apEvent(type,detail){
 }
 function saveAutopilotState(){
   if(cfg.idleOnly) return;
+  if(Date.now()-(autopilot.lastSaveAt||0)<2000) return; autopilot.lastSaveAt=Date.now();
   try{
     const activeTasks=autopilot.tasks.filter(t=>['running','paused','pending','deferred'].includes(t.status));
     const finishedTasks=autopilot.tasks.filter(t=>!['running','paused','pending','deferred'].includes(t.status)).slice(-80);
@@ -2248,9 +3219,9 @@ function resumePausedTask(){
 function forceReturnHome(reason='safety-return',opts={}){
   if(!autopilot.home||!bot.entity?.position) return null;
   const homeDist=Math.hypot(bot.entity.position.x-autopilot.home.x,bot.entity.position.z-autopilot.home.z);
-  const action=opts.action||(timeInfo().night&&homeDist<=3.5&&autopilot.bed?'sleep':'return-home');
+  const action=opts.action||(timeInfo().night&&(isInsideHouse()||homeDist<=4.5)&&autopilot.bed?'sleep':'return-home');
   cancelNonSafeExecutions(reason,{scheduleRetry:true});
-  if(homeDist<=3.5&&action!=='sleep'){
+  if((isInsideHouse()||homeDist<=4.5)&&action!=='sleep'){
     autopilot.currentTaskId=null; autopilot.goal={type:'idle',emergency:action}; autopilot.pathKey='';
     clearControls(); try{bot.pathfinder.stop();}catch(_){}
     if(!autopilot.emergency) autopilot.emergency={active:true,reasons:[reason],action:'wait-home',startedAt:Date.now(),updatedAt:Date.now()};
@@ -2280,6 +3251,11 @@ function forceReturnHome(reason='safety-return',opts={}){
 }
 // Flee direction: evaluate candidate angles with LiDAR/cost, ban stuck directions
 const fleeState={banned:[],lastPos:null,lastAt:0,angle:null};
+function nearDoorEntry(p=bot.entity.position){
+  if(!autopilot.home||!p) return false;
+  const plan=housePlan();
+  return isInsideHouse()||(p.z>=plan.maxZ-1&&p.z<=plan.maxZ+7&&Math.abs(p.x-(plan.door.x+0.35))<=7&&p.y>=plan.door.y-6&&p.y<=plan.door.y+2);
+}
 function fleeDirection(hostile){
   const p=bot.entity.position, now=Date.now();
   // stuck detection: fleeing but horizontal movement <0.3 in 0.8s -> ban current angle
@@ -2301,7 +3277,10 @@ function fleeDirection(hostile){
     let score=Math.cos(off)*10; // prefer away from hostile
     // home bias
     if(autopilot.home){ const hx=autopilot.home.x-p.x,hz=autopilot.home.z-p.z,hl=Math.hypot(hx,hz)||1;
-      score+=((dx*hx+dz*hz)/hl)*((bot.food<=6||bot.health<=6)?14:4); }
+      const homeWeight=(hl<=16)?55:((bot.health<=10&&hl<=20)?45:((bot.food<=6||bot.health<=10||p.y<autopilot.home.y-4)?18:7));
+      score+=((dx*hx+dz*hz)/hl)*homeWeight;
+      if(hl<=20) score-=Math.max(0,Math.hypot(p.x+dx*6-autopilot.home.x,p.z+dz*6-autopilot.home.z)-hl)*10;
+    }
     // obstacle cost along ray 1..6 blocks from lidar points
     for(const pt of lidar.points){
       if(pt.y<p.y-0.5||pt.y>p.y+2.5) continue;
@@ -2313,12 +3292,12 @@ function fleeDirection(hostile){
     // cliff check at 3 blocks ahead: no floor within 3 down = penalty
     const ax=Math.floor(p.x+dx*3),az=Math.floor(p.z+dz*3); let floor=false;
     for(let y=Math.floor(p.y);y>=Math.floor(p.y)-3;y--){ const n=blockName(new Vec3(ax,y,az)); if(isSolid(n)||n==='water'){floor=true;break;} if(n==='lava'){score-=100;floor=true;break;} }
-    if(!floor) score-=40;
+    if(!floor) score-=40; if(autopilot.home&&floor){ let fy=null; for(let y=Math.floor(p.y)+2;y>=Math.floor(p.y)-10;y--){ if(isSolid(blockName(new Vec3(ax,y,az)))){fy=y;break;} } if(fy!==null&&fy<autopilot.home.y-5) score-=90; if(ax>autopilot.home.x+3&&fy!==null&&fy<autopilot.home.y-2) score-=70; const plan=housePlan(); const stageX=plan.door.x+0.35,stageZ=plan.maxZ+5.5; if(Math.hypot(p.x-autopilot.home.x,p.z-autopilot.home.z)<=20) score+=((dx*(stageX-p.x)+dz*(stageZ-p.z))/(Math.hypot(stageX-p.x,stageZ-p.z)||1))*35; }
     if(!best||score>best.score) best={ang,score,off};
   }
   if(!best) best={ang:baseAng+Math.PI/2,score:-999,off:1.57};
   fleeState.angle=best.ang;
-  return {dest:new Vec3(p.x+Math.cos(best.ang)*14,p.y,p.z+Math.sin(best.ang)*14),off:best.off,score:best.score};
+  return {dest:new Vec3(p.x+Math.cos(best.ang)*10,p.y,p.z+Math.sin(best.ang)*10),off:best.off,score:best.score};
 }
 
 
@@ -2348,8 +3327,18 @@ setInterval(()=>{
   const hostile=nearestThreat();
   const hd=hostile?hostile.position.distanceTo(p):999;
   const atHome2=autopilot.home&&p.distanceTo(new Vec3(autopilot.home.x,autopilot.home.y,autopilot.home.z))<4;
-  if(hostile&&hd<=((hostile.name==='skeleton'||hostile.name==='pillager'||hostile.name==='stray')?12:12)&&autopilot.goal.type!=='fight'&&!(atHome2&&hd>6)){
-    autopilot.reflexUntil=Date.now()+400; if(bot.health<=10) emergencyController('reflex-hostile-low-hp'); else pauseCurrentTask('flee-hostile');
+  const planNow=autopilot.home?housePlan():null;
+  const hostileInside=!!(planNow&&hostile&&hostile.position.x>=planNow.minX&&hostile.position.x<=planNow.maxX+1&&hostile.position.z>=planNow.minZ&&hostile.position.z<=planNow.maxZ+1&&hostile.position.y>=planNow.wallMinY-0.5&&hostile.position.y<=planNow.roofY+0.5);
+  const safeInsideHouse=!!(planNow&&isInsideHouse()&&!hostileInside);
+  if(hostile&&hostileInside&&isInsideHouse()&&hd<=3.4){
+    autopilot.reflexUntil=Date.now()+400;
+    bot.lookAt(hostile.position.offset(0,(hostile.height||1.8)*0.7,0),true).catch(()=>{});
+    bot.setControlState('forward',hd>1.8); bot.setControlState('jump',bot.entity.onGround);
+    if(Date.now()-(autopilot.lastAttackAt||0)>=620){ bot.attack(hostile); autopilot.lastAttackAt=Date.now(); apEvent('house-hostile-attack',hostile.name+' dist '+hd.toFixed(1)); }
+    apAction('fight-house-hostile',hostile.name+' inside house dist '+hd.toFixed(1)); return;
+  }
+  if(hostile&&hd<=12&&autopilot.goal.type!=='fight'&&!isInsideHouse()&&!(atHome2&&hd>6)&&!safeInsideHouse&&!(nearDoorEntry()&&(hd>3.5||autopilot.goal.type==='home'))){
+    autopilot.reflexUntil=Date.now()+400; if(bot.health<=10||bot.food<=8||autopilot.goal.type==='hunt') emergencyController('reflex-hostile-low-hp'); else pauseCurrentTask('flee-hostile');
     try{bot.pathfinder.stop();}catch(_){}
     const fd=fleeDirection(hostile); directMoveToward(fd.dest,true);
     if(autopilot.status!=='flee-hostile') apEvent('hostile-close',`${hostile.name} dist ${hd.toFixed(1)} fleeOff ${fd.off.toFixed(2)}`);
@@ -2383,7 +3372,7 @@ setInterval(()=>{
     const prey=nearestEntity(e=>names.has(e.name)&&e.position.distanceTo(p)<=3.2);
     if(prey&&Date.now()-autopilot.lastAttackAt>=620){ bot.attack(prey); autopilot.lastAttackAt=Date.now(); apAction('hunt',`reflex attack ${prey.name}`); }
   }
-  if(autopilot.status==='flee-hostile'&&hd>14) resumePausedTask();
+  if(autopilot.status==='flee-hostile'&&hd>14&&bot.health>10&&bot.food>8) resumePausedTask();
 },75);
 // Planning loop 1s: emergency control, expiry, consistency, timeout, progress
 setInterval(()=>{
@@ -2395,6 +3384,7 @@ setInterval(()=>{
     const retry=ensureRetryState();
     for(const [skill,rec] of Object.entries(retry.cooldowns)) if(rec.class==='night'&&rec.retryAt>Date.now()){ rec.retryAt=Date.now(); }
     autopilot.emergency=null;
+    autopilot.exploreTarget=null; autopilot.exploreUntil=0; autopilot.escalation=0; autopilot.pathKey='';
     apEvent('dawn','paused tasks discarded; night retry cooldowns released');
   }
   autopilot.wasNight=!!night;
@@ -2428,21 +3418,32 @@ setInterval(()=>{
     }
   }
   // progress toward goal every ~2s
-  const dest=autopilot.goal.x!==undefined?autopilot.goal:(autopilot.goal.type==='home'?autopilot.home:null);
-  if(dest&&['goto','home'].includes(autopilot.goal.type)){
+  let dest=autopilot.goal.x!==undefined?autopilot.goal:(autopilot.goal.type==='home'?autopilot.home:null);
+  if(dest&&autopilot.goal.type==='home'&&autopilot.home){
+    const plan=housePlan();
+    dest=isInsideHouse()?{x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ-1.5}:(p.z>plan.maxZ+0.5&&Math.hypot(p.x-autopilot.home.x,p.z-autopilot.home.z)<=11?(p.z>plan.maxZ+1.8?{x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ+1.5}:{x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ-1.5}):{x:plan.door.x+0.35,y:plan.door.y,z:plan.maxZ+2.5});
+    if(isInsideHouse()){ autopilot.exploreTarget=null; autopilot.exploreUntil=0; }
+  }
+  if(dest&&['goto','home'].includes(autopilot.goal.type)&&!(autopilot.goal.type==='home'&&isInsideHouse()&&Math.hypot(p.x-dest.x,p.z-dest.z)<=3.5)){
     const dist=Math.hypot(p.x-dest.x,p.z-dest.z);
     if(autopilot.lastGoalDist===null||dist<autopilot.lastGoalDist-0.5){ autopilot.lastGoalDist=dist; autopilot.lastProgressAt=Date.now(); autopilot.escalation=0; }
     else if(Date.now()-autopilot.lastProgressAt>2000){
       autopilot.lastProgressAt=Date.now(); autopilot.escalation=Math.min(5,autopilot.escalation+1);
       apEvent('stuck-escalation',`level ${autopilot.escalation} dist ${dist.toFixed(1)}`);
       if(autopilot.escalation===1){ autopilot.strafeDir*=-1; autopilot.strafeUntil=Date.now()+1200; }
-      if(autopilot.escalation===2){ bot.setControlState('jump',true); directMoveToward(dest,true); }
+      if(autopilot.escalation===2){ bot.setControlState('jump',!!bot.entity.onGround); directMoveToward(dest,true); }
       if(autopilot.escalation===3){ clearHeadObstacles('planning-stuck').catch(()=>{}); }
       if(autopilot.escalation===4){
-        const chosen=chooseReturnDetour(dest);
-        autopilot.exploreTarget=chosen?chosen.dest:clampHomeTarget({x:p.x-12,y:p.y,z:p.z-12},44);
-        autopilot.exploreUntil=Date.now()+20000; autopilot.lastReturnDetourAt=Date.now(); directMoveToward(autopilot.exploreTarget,false); autopilot.pathKey='';
-        apEvent('return-detour',`escalation4 detour ${Math.round(autopilot.exploreTarget.x)},${Math.round(autopilot.exploreTarget.z)} planLen=${chosen?.planLen??'?'}`);
+        const plan4=housePlan(); const nearDoorSouth4=p.z>plan4.maxZ+0.5&&autopilot.home&&Math.hypot(p.x-autopilot.home.x,p.z-autopilot.home.z)<=9;
+        const chosen=(isInsideHouse()||nearDoorSouth4)?null:chooseReturnDetour(dest);
+        if(chosen&&chosen.planLen<999){
+          autopilot.exploreTarget=chosen.dest;
+          autopilot.exploreUntil=Date.now()+20000; autopilot.lastReturnDetourAt=Date.now(); directMoveToward(autopilot.exploreTarget,false); autopilot.pathKey='';
+          apEvent('return-detour',`escalation4 detour ${Math.round(autopilot.exploreTarget.x)},${Math.round(autopilot.exploreTarget.z)} planLen=${chosen.planLen}`);
+        } else {
+          autopilot.exploreTarget=null; autopilot.exploreUntil=0; autopilot.pathKey='';
+          apEvent('return-detour-skipped',isInsideHouse()?'inside house':(nearDoorSouth4?'near door south: direct entry':'no reachable detour'));
+        }
       }
       if(autopilot.escalation>=5){ autopilot.blacklist.push({x:Math.floor(p.x),z:Math.floor(p.z),until:Date.now()+120000}); apEvent('blacklist',`${Math.floor(p.x)},${Math.floor(p.z)}`); recordFailure('stuck','escalation5'); autopilot.pathKey=''; autopilot.escalation=0; }
     }
@@ -2613,11 +3614,17 @@ function metrics(){
     stuckRecoveryRate:m.stuckEvents?Math.round(m.stuckRecovered/m.stuckEvents*100)/100:null};
 }
 function curriculum(){
+  if(autopilot.memory?.bed) autopilot.bed=autopilot.memory.bed;
   const inv=invMap(), ti=timeInfo(), dg=dangerInfo();
   const planks=Object.entries(inv).filter(([k])=>k.endsWith('_planks')).reduce((a,[,v])=>a+v,0);
   const logs=Object.entries(inv).filter(([k])=>k.endsWith('_log')).reduce((a,[,v])=>a+v,0);
   const wool=woolCount(inv), hasBedItem=Object.keys(inv).some(k=>k.endsWith('_bed'));
   const food=['cooked_mutton','cooked_porkchop','cooked_beef','cooked_chicken','bread','mutton','porkchop','beef','chicken','baked_potato','golden_carrot','carrot','apple'].reduce((a,k)=>a+(inv[k]||0),0);
+  const chestInv={}; for(const i of (autopilot.memory.chestContents||[])) chestInv[i.name]=(chestInv[i.name]||0)+i.count;
+  const chestPlanks=Object.entries(chestInv).filter(([k])=>k.endsWith('_planks')).reduce((a,[,v])=>a+v,0);
+  const chestLogs=Object.entries(chestInv).filter(([k])=>k.endsWith('_log')).reduce((a,[,v])=>a+v,0);
+  const woodEquiv=planks+logs*4+chestPlanks+chestLogs*4;
+  const hasPickaxe=!!(inv.wooden_pickaxe||inv.stone_pickaxe||inv.iron_pickaxe||chestInv.wooden_pickaxe||chestInv.stone_pickaxe||chestInv.iron_pickaxe);
   const tasks=[];
   const add=(skill,reason,verify,params={})=>{
     const retry=retryInfo(skill);
@@ -2625,9 +3632,9 @@ function curriculum(){
     tasks.push({skill,reason,verify,params:adjusted,retry:retry?{active:retry.active,retryAt:retry.retryAt,remainingMs:retry.remainingMs,class:retry.class,failures:retry.failures,fallbackAction:retry.fallbackAction}:null});
   };
   const homeDist=autopilot.home&&bot.entity?Math.hypot(bot.entity.position.x-autopilot.home.x,bot.entity.position.z-autopilot.home.z):0;
-  const hostile=nearestThreat(); const hostileDist=hostile&&bot.entity?hostile.position.distanceTo(bot.entity.position):999;
-  const returnDeadline=ti.shouldHeadHome||(!ti.night&&ti.homeEtaSec!==null&&ti.secToNight<=ti.homeEtaSec+180);
-  const atHome=homeDist<=3.5;
+  const hostileDist=nearestHostileDistance();
+  const returnDeadline=ti.shouldHeadHome||(!ti.night&&ti.homeEtaSec!==null&&ti.secToNight<=ti.homeEtaSec+60);
+  const atHome=isInsideHouse()||homeDist<=4.5;
   const recoveryAllowed=atHome&&!ti.night&&hostileDist>16&&!returnDeadline;
   const safetyOnly=ti.night||returnDeadline||dg.score>=70&&!recoveryAllowed||(bot.health<=6||bot.food<=4)&&!recoveryAllowed||autopilot.emergency?.active||returnInProgress();
   if(safetyOnly){
@@ -2640,24 +3647,34 @@ function curriculum(){
   }
   if(recoveryAllowed&&(bot.health<=10||bot.food<=8)){
     if(food>0) add('eat','recovery at home: eat first','hunger/health recovering');
-    else if(bot.health>6&&bot.food>2) add('hunt_food','recovery at home: near-home food hunt only, no sprint, radius 24','food items >=1',{count:1,searchRadius:24,nearHomeOnly:true,recovery:true});
-    else add('go_home','critical hp/food and no food: do not hunt, wait at home for AI exception handling','at home, no new hunt');
+    else if(bot.health>6&&bot.food>2&&ti.secToNight>150&&(!inv.wooden_pickaxe&&!inv.stone_pickaxe&&!inv.iron_pickaxe||!chestBlockExists())&&planks+logs*4<17) add('gather_wood','recovery: reachable trunk wood first for tools/chest before food hunt','logs/planks enough for tools+chest',{count:6,maxDistance:24,nearHomeOnly:true,recovery:true});
+    else if(criticalFoodRecoveryAllowed({night:ti.night,hp:bot.health,food:bot.food,foodItems:food,hostileDist,secToNight:ti.secToNight,homeDist})) add('hunt_food','critical hunger, no food: safe daytime near-home recovery hunt before house/tools; no sprint','food items >=1',{count:1,searchRadius:24,nearHomeOnly:true,recovery:true,criticalRecovery:true});
+    else if(bot.health>10&&bot.food>2&&hostileDist>16&&ti.timeOfDay>1000) add('hunt_food','recovery at home: near-home food hunt only, no sprint, radius 24','food items >=1',{count:1,searchRadius:24,nearHomeOnly:true,recovery:true});
+    else add('go_home',bot.health<=4&&bot.food<=2&&food===0?'intentional-respawn candidate only after valuables are secured and safe food recovery is impossible':'critical hp/food and no food: unsafe to hunt now, shelter at home','at home, no unsafe hunt');
   }
   const sheepRetry=retryInfo('hunt_sheep');
   const searchRadius=sheepRetry?.nextParams?.searchRadius||32;
   if(!autopilot.bed&&!hasBedItem){
     if(wool<3) add('hunt_sheep',`bed first: wool ${wool}/3, near-home search radius ${searchRadius}`,'wool >=3 in inventory or chest',{count:3,searchRadius,nearHomeOnly:true});
-    if(planks+logs*4<7) add('gather_wood',`bed needs 3 planks + table: planks ${planks} logs ${logs}`,'planks+logs*4 >=7',{count:4,maxDistance:32,nearHomeOnly:true});
+    if(planks+logs*4<7) add('gather_wood',`bed needs 3 planks + table: planks ${planks} logs ${logs}`,'planks+logs*4 >=7',{count:6,maxDistance:24,nearHomeOnly:true,recovery:true});
     if(wool>=3&&planks>=3) add('make_bed','wool and planks ready','bed block placed and memory.bed set');
     const bp=bedPlan(); if(!bp.feasible) add('go_home',`bed not feasible before night (est ${bp.estSec}s vs ${bp.secToNight}s): shelter first`,'shelter set before night');
   }
   const canWorkAway=!ti.night&&!returnDeadline&&homeDist<=((bot.health<=10||bot.food<=8)?28:40)&&ti.secToNight>(ti.homeEtaSec||0)+((bot.health<=10||bot.food<=8)?240:180);
-  if(canWorkAway&&bot.food!==undefined&&bot.food<=12&&food===0) add('hunt_food','hunger low and no food, near home in daytime','food items >=2',{count:2,searchRadius:(bot.health<=10||bot.food<=8)?24:32,nearHomeOnly:true,recovery:bot.health<=10||bot.food<=8});
-  if(autopilot.bed&&!inv.stone_pickaxe&&!inv.iron_pickaxe&&homeDist<=24&&ti.secToNight>420&&bot.health>6&&bot.food>4) add('craft_tools','bed done: stone tools next, near home with daylight margin','stone_pickaxe in inventory');
-  if(canWorkAway&&autopilot.bed&&food<4&&bot.health>10&&bot.food>8) add('hunt_food','stock cooked food near home in daytime','food items >=4',{count:4,searchRadius:32,nearHomeOnly:true});
-  if(canWorkAway&&autopilot.bed&&inv.stone_pickaxe&&!inv.iron_chestplate&&homeDist<=24&&ti.secToNight>420) add('mine_iron','bed+house done: iron via staircase only, near home daytime','iron >=24 or iron armor crafted',{count:12,maxDistance:24,nearHomeOnly:true});
+  if(canWorkAway&&bot.health>10&&hostileDist>16&&bot.food!==undefined&&bot.food<=12&&bot.food>4&&food===0) add('hunt_food','hunger low and no food, near home in daytime','food items >=2',{count:2,searchRadius:(bot.health<=10||bot.food<=8)?24:32,nearHomeOnly:true,recovery:bot.health<=10||bot.food<=8});
+  if(autopilot.bed&&(!hasPickaxe||!chestBlockExists())&&woodEquiv<17&&homeDist<=32&&ti.secToNight>120&&bot.health>6&&bot.food>2&&hostileDist>12) add('gather_wood','tools/chest need wood first: reachable trunk logs','wood incl chest >=17',{count:6,maxDistance:24,nearHomeOnly:true,recovery:true});
+  if(autopilot.bed&&(!inv.stone_pickaxe&&!inv.iron_pickaxe||!chestBlockExists())&&(woodEquiv>=9||hasPickaxe)&&homeDist<=24&&ti.secToNight>180&&bot.health>6&&bot.food>=2) add('craft_tools','bed done: retrieve chest materials, gather exposed stone, craft stone tools/furnace','stone tools and furnace ready',{nearHomeOnly:true,recovery:true});
+  if(autopilot.bed&&food>=6&&homeDist<=8&&chestBlockExists()) add('deposit_chest','store surplus food/materials, keep a small working set','surplus deposited',{surplus:true});
+  if(canWorkAway&&autopilot.bed&&(inv.stone_pickaxe||woodEquiv>=9)&&food<4&&bot.health>10&&bot.food>8&&hostileDist>16) add('hunt_food','stock food in daytime; prey scarce near cliff, search radius 32','food items >=2',{count:2,searchRadius:32,nearHomeOnly:true,recovery:false});
+  if(food>=4&&homeDist>8) add('go_home','food secured: return home and deposit surplus','at home with food');
+  const house=houseStatus();
+  if(autopilot.bed&&autopilot.home&&!house.complete&&homeDist<=24&&ti.secToNight>240&&bot.health>6&&bot.food>2) add('build_house',`closed house incomplete: missing ${house.missing.length}/${house.total} blocks; gather materials then walls/roof/floor/door`,'house walls roof floor door verified',{nearHomeOnly:true});
+  const stairs=house.complete?stairsStatus():{complete:true,missing:[]};
+  if(autopilot.bed&&house.complete&&!stairs.complete&&homeDist<=24&&ti.secToNight>180&&bot.health>6&&bot.food>2) add('build_stairs','door south stairs missing '+stairs.missing.length+'/'+stairs.cells.length+': permanent entry route before iron/food stock','stairs blocks verified south of door',{nearHomeOnly:true});
+  if(canWorkAway&&autopilot.bed&&house.complete&&stairs.complete&&bot.health>14&&bot.food>10&&hostileDist>12&&ti.secToNight>300&&(!autopilot.memory.flatten||Date.now()-(autopilot.memory.flatten.checkedAtMs||0)>600000)) add('flatten_ground','low priority after food/tools/house/stairs: flatten door/stairs-south/return route hollows and protrusions','flatten record with filled/removed counts and coordinates',{maxBlocks:12,nearHomeOnly:true});
+  if(canWorkAway&&autopilot.bed&&house.complete&&inv.stone_pickaxe&&!inv.iron_chestplate&&homeDist<=24&&ti.secToNight>420) add('mine_iron','bed+house done: iron via staircase only, near home daytime','iron >=24 or iron armor crafted',{count:12,maxDistance:24,nearHomeOnly:true});
   if(canWorkAway&&inv.iron_chestplate&&inv.flint_and_steel&&homeDist<=24) add('build_gate','iron gear + flint ready near home','portal blocks confirmed');
-  if(!tasks.length) add(canWorkAway&&bot.health>10&&bot.food>8?'hunt_food':'go_home',canWorkAway?'maintain food stock near home':'wait/return home until safe daylight','food items >=4 or at home',{count:2,searchRadius:24,nearHomeOnly:true});
+  if(!tasks.length) add(canWorkAway&&bot.health>10&&bot.food>8&&hostileDist>16&&ti.secToNight>300&&(inv.wooden_sword||inv.stone_sword||inv.iron_sword||hasPickaxe)?'hunt_food':'go_home',canWorkAway&&hostileDist>16?'maintain food stock near home only with weapon/tools and no nearby hostile':'wait/return home: nearby hostile or no weapon/tools for food stock hunt','food items >=4 or at home',{count:2,searchRadius:16,nearHomeOnly:true,maxDistance:16});
   return {generatedAt:Date.now(),phase:currentPhase(ti.timeOfDay),secToNight:ti.secToNight,danger:dg,bedPlan:bedPlan(),metrics:metrics(),safetyOnly:false,recoveryAllowed,
     state:{wool,planks,logs,food,bed:autopilot.bed,home:autopilot.home,hp:bot.health,hunger:bot.food,homeDist:Math.round(homeDist),hostileDist:Math.round(hostileDist)},
     next:tasks, lessons:(autopilot.memory.lessons||[]).slice(-8),retryCooldowns:ensureRetryState().cooldowns};
@@ -2710,8 +3727,1074 @@ function verifySkill(sk){
     case 'make_bed': return {ok:!!autopilot.bed,evidence:'bed '+(autopilot.bed?JSON.stringify(autopilot.bed):'null')};
     case 'go_home': return {ok:!!(autopilot.home&&bot.entity&&bot.entity.position.distanceTo(new Vec3(autopilot.home.x,autopilot.home.y,autopilot.home.z))<=4),evidence:'dist to home'};
     case 'eat': return {ok:bot.food>6,evidence:'food '+bot.food};
+    case 'build_house': { const h=houseStatus(); return {ok:h.complete,evidence:`house missing ${h.missing.length}/${h.total}`}; }
+    case 'build_stairs': { const st=stairsStatus(); return {ok:st.complete,evidence:`stairs missing ${st.missing.length}/${st.cells.length}`}; }
     default: return {ok:sk.status==='succeeded',evidence:sk.detail||sk.reason||''};
   }
+}
+
+function flattenTargetY(x,z,plan){ return plan.door.y-(z-plan.maxZ); }
+function flattenProtectedCell(x,y,z,plan){
+  if(x>=plan.minX&&x<=plan.maxX&&z>=plan.minZ&&z<=plan.maxZ) return true;
+  try{ if(stairCells(plan).some(c=>c.x===x&&c.y===y&&c.z===z)) return true; }catch(_){}
+  const b=bot.blockAt(new Vec3(x,y,z));
+  if(b&&(PROTECTED_BLOCKS.has(b.name)||b.name.endsWith('_bed')||b.name.endsWith('_door')||b.name.endsWith('_sapling')||b.name==='farmland'||b.name==='wheat'||b.name.endsWith('_log')||b.name.endsWith('_planks'))) return true;
+  for(const q of (autopilot.memory.saplings||[])) if(q.x===x&&q.z===z) return true;
+  const f=autopilot.memory.farm; if(f&&x>=f.minX&&x<=f.maxX&&z>=f.minZ&&z<=f.maxZ) return true;
+  return false;
+}
+async function flattenGround(params={},token){
+  throwIfCancelled(token);
+  const plan=housePlan(); const maxBlocks=Math.max(1,Math.min(24,params.maxBlocks||12));
+  const ti=timeInfo(); const hostileDist=nearestHostileDistance();
+  if(!params.force&&(ti.night||ti.secToNight<300||bot.health<=10||bot.food<=8||hostileDist<=12))
+    return {ok:false,reason:`flatten deferred night=${ti.night} secToNight=${ti.secToNight} hp=${bot.health} food=${bot.food} hostile=${Math.round(hostileDist)}`};
+  if(itemCount('dirt')+itemCount('cobblestone')<12) await withdrawFromChest({dirt:12,cobblestone:12},token).catch(e=>{throwIfCancelled(token); console.log('flatten withdraw fail',String(e.message||e));});
+  await exitHouseIfInside(token).catch(e=>{throwIfCancelled(token);});
+  const range={minX:plan.door.x-3,maxX:plan.door.x+5,minZ:plan.maxZ+1,maxZ:plan.maxZ+6};
+  const filled=[],removed=[],skipped=[];
+  const fillNames=['dirt','cobblestone','oak_planks','birch_planks','spruce_planks','jungle_planks','acacia_planks','dark_oak_planks','mangrove_planks','cherry_planks','bamboo_planks'];
+  const cells=[];
+  for(let z=plan.maxZ+3;z<=range.maxZ;z++) for(let x=plan.door.x+3;x<=range.maxX;x++) cells.push({x,z,east:true});
+  for(let z=range.maxZ;z>=range.minZ;z--) for(let x=range.minX;x<=range.maxX;x++) if(!cells.some(c=>c.x===x&&c.z===z)) cells.push({x,z,east:false});
+  outer:
+  for(const cell of cells){
+    if((filled.length+removed.length)>=maxBlocks) break;
+    { const x=cell.x, z=cell.z;
+      throwIfCancelled(token);
+      const t2=timeInfo(); const hd=nearestHostileDistance();
+      if(t2.night||t2.secToNight<180||bot.health<=10||bot.food<=8||hd<=8){ skipped.push({x,z,reason:'safety-stop'}); break outer; }
+      const targetY=flattenTargetY(x,z,plan);
+      let surface=null;
+      for(let y=targetY+1;y>=targetY-8;y--){ const b=bot.blockAt(new Vec3(x,y,z)); if(b&&b.boundingBox==='block'){surface={y,name:b.name};break;} }
+      if(!surface){ skipped.push({x,z,targetY,reason:'deep-void-not-filled'}); continue; }
+      if(surface.y<targetY){
+        for(let y=surface.y+1;y<=targetY&&(filled.length+removed.length)<maxBlocks;y++){
+          if(flattenProtectedCell(x,y,z,plan)){skipped.push({x,y,z,reason:'protected'});continue;}
+          const mat=fillNames.find(n=>itemCount(n)>(n.endsWith('_planks')?4:0));
+          if(!mat){skipped.push({x,y,z,reason:'no-surplus-fill'});break;}
+          try{ await gotoPos(x+0.5,surface.y+1,z+2.5,3.2,8000,token); }catch(e){throwIfCancelled(token);}
+          if(Math.floor(bot.entity.position.x)===x&&Math.floor(bot.entity.position.z)===z){skipped.push({x,y,z,reason:'bot-standing-there'});continue;}
+          try{ await placeItemAt(mat,x,y,z,'flatten'); filled.push({x,y,z,material:mat}); decisionLog('flatten-fill',`${mat} at ${x},${y},${z}`); }
+          catch(e){ skipped.push({x,y,z,reason:String(e.message||e)}); break; }
+        }
+      } else if(surface.y>targetY&&surface.y-targetY<=2&&(itemCount('dirt')+itemCount('cobblestone')>=8)){
+        const b=bot.blockAt(new Vec3(x,surface.y,z));
+        if(b&&['dirt','grass_block','stone','cobblestone','gravel','sand'].includes(b.name)&&!flattenProtectedCell(x,surface.y,z,plan)){
+          try{ await gotoPos(x+0.5,surface.y+1,z+2.5,3.2,8000,token); await equipToolFor(b); const beforeDirt=itemCount('dirt')+itemCount('cobblestone'); await bot.dig(b); removed.push({x,y:surface.y,z,name:b.name}); for(let pi=0;pi<12&&itemCount('dirt')+itemCount('cobblestone')<=beforeDirt;pi++){ const drop=Object.values(bot.entities).filter(e=>e&&e.position&&e.name==='item'&&e.position.distanceTo(bot.entity.position)<6).sort((a,b2)=>a.position.distanceTo(bot.entity.position)-b2.position.distanceTo(bot.entity.position))[0]; if(!drop) break; directMoveToward(drop.position,false); await new Promise(r=>setTimeout(r,300)); } clearControls(); decisionLog('flatten-remove',`${b.name} at ${x},${surface.y},${z}`); }
+          catch(e){ throwIfCancelled(token); skipped.push({x,y:surface.y,z,reason:String(e.message||e)}); }
+        }
+      }
+    }
+  }
+  const rec={range,filled,removed,skipped:skipped.slice(0,30),filledCount:filled.length,removedCount:removed.length,checkedAt:new Date().toISOString(),checkedAtMs:Date.now()};
+  autopilot.memory.flatten=rec; saveAutopilotState();
+  decisionLog('flatten-ground',`range x${range.minX}..${range.maxX} z${range.minZ}..${range.maxZ} filled ${filled.length} removed ${removed.length} skipped ${skipped.length}`);
+  return {ok:filled.length+removed.length>0,reason:filled.length+removed.length?undefined:'no flatten change (protected/no surplus material/already flat)',...rec};
+}
+
+
+// ===== Chunk digging (separate flat test world; state kept apart from survival memory) =====
+const CHUNK_DIG_STATE_FILE='chunk_dig_state.json';
+function chunkDigLoadState(){ try{ return JSON.parse(fs.readFileSync(CHUNK_DIG_STATE_FILE,'utf8')); }catch(_){ return null; } }
+function chunkDigSaveState(st){ st.updatedAt=new Date().toISOString(); try{ fs.writeFileSync(CHUNK_DIG_STATE_FILE,JSON.stringify(st,null,2)); }catch(e){ console.log('chunk dig state save fail',String(e.message||e)); } }
+
+// Scaffold registry: every block the digging job places is recorded so it can be
+// broken again while crossing / once it is no longer needed, instead of being
+// left inside the pit. Persisted across layers and restarts.
+const SCAFFOLD_FILE='scaffold_blocks.json';
+let scaffoldRegistry=null;
+function scaffoldLoad(){
+  if(scaffoldRegistry) return scaffoldRegistry;
+  try{ scaffoldRegistry=JSON.parse(fs.readFileSync(SCAFFOLD_FILE,'utf8')); }catch(_){ scaffoldRegistry=[]; }
+  if(!Array.isArray(scaffoldRegistry)) scaffoldRegistry=[];
+  return scaffoldRegistry;
+}
+function scaffoldSave(){ try{ fs.writeFileSync(SCAFFOLD_FILE,JSON.stringify(scaffoldRegistry||[])); }catch(e){ console.log('scaffold save fail',String(e.message||e)); } }
+function scaffoldKey(x,y,z){ return x+','+y+','+z; }
+function registerScaffold(x,y,z,mat,purpose){
+  const list=scaffoldLoad(); const k=scaffoldKey(x,y,z);
+  const old=list.find(e=>scaffoldKey(e.x,e.y,e.z)===k);
+  if(old){ old.mat=mat; old.purpose=purpose; old.at=Date.now(); }
+  else list.push({x,y,z,mat,purpose,at:Date.now()});
+  scaffoldSave();
+}
+function unregisterScaffold(x,y,z){
+  const list=scaffoldLoad(); const k=scaffoldKey(x,y,z);
+  const next=list.filter(e=>scaffoldKey(e.x,e.y,e.z)!==k);
+  if(next.length!==list.length){ scaffoldRegistry=next; scaffoldSave(); }
+}
+// Safe to break only when it is not holding the bot up, not the target cell or
+// the floor the bot is about to stand on for it, within reach, still the same
+// material we placed, and not plugging lava/water.
+function scaffoldCleanupSafe(e,cell){
+  if(!bot.entity?.position) return false;
+  const bp=bot.entity.position.floored();
+  if(e.x===bp.x&&e.z===bp.z&&e.y>=bp.y-1&&e.y<=bp.y+1) return false; // under feet / feet / head
+  if(e.x===-177&&e.z===256) return false; // water column
+  if(cell){
+    if(e.x===cell.x&&e.y===cell.y&&e.z===cell.z) return false;
+    if(e.y===cell.y&&Math.hypot(e.x-cell.x,e.z-cell.z)<=3) return false; // stand floor for target
+  }
+  const pos=new Vec3(e.x,e.y,e.z);
+  if(bot.entity.position.distanceTo(pos.offset(0.5,0.5,0.5))>4.2) return false;
+  const b=bot.blockAt(pos);
+  if(!b||b.name!==e.mat||isProtectedBlock(b)) return false;
+  for(const d of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0]]){
+    const n=blockName(pos.offset(d[0],d[1],d[2]));
+    if(n==='lava') return false;
+  }
+  if(blockName(pos.offset(0,1,0))==='water') return false;
+  return true;
+}
+async function digScaffold(e,token,reason){
+  const pos=new Vec3(e.x,e.y,e.z); const b=bot.blockAt(pos);
+  if(!b||['air','cave_air'].includes(b.name)){ unregisterScaffold(e.x,e.y,e.z); return true; }
+  try{
+    await equipToolFor(b);
+    await bot.lookAt(pos.offset(0.5,0.5,0.5),true).catch(()=>{});
+    await safeDig(b,token);
+  }catch(err){ throwIfCancelled(token); apEvent('chunk-dig-scaffold-cleanup-fail',e.x+','+e.y+','+e.z+' '+String(err.message||err)); return false; }
+  const gone=['air','cave_air'].includes(blockName(pos));
+  if(gone){ unregisterScaffold(e.x,e.y,e.z); apEvent('chunk-dig-scaffold-cleanup',reason+' '+e.mat+' at '+e.x+','+e.y+','+e.z); }
+  return gone;
+}
+async function cleanupScaffolds(token,opts={}){
+  const limit=opts.limit??2, olderThanMs=opts.olderThanMs??15000, cell=opts.cell||null, reason=opts.reason||'periodic';
+  if(!bot.entity?.position) return 0;
+  const now=Date.now();
+  const bp0=bot.entity.position;
+  const candidates=scaffoldLoad()
+    .filter(e=>now-(e.at||0)>=olderThanMs&&Math.abs(e.x-bp0.x)<=5&&Math.abs(e.y-bp0.y)<=5&&Math.abs(e.z-bp0.z)<=5)
+    .map(e=>({...e,dist:bp0.distanceTo(new Vec3(e.x+0.5,e.y+0.5,e.z+0.5))}))
+    .filter(e=>e.dist<=4.2)
+    .sort((a,b)=>a.dist-b.dist);
+  let cleaned=0;
+  for(const e of candidates){
+    if(cleaned>=limit) break;
+    throwIfCancelled(token);
+    const cur=bot.blockAt(new Vec3(e.x,e.y,e.z));
+    if(!cur||['air','cave_air'].includes(cur.name)){ unregisterScaffold(e.x,e.y,e.z); continue; }
+    if(cur.name!==e.mat){ unregisterScaffold(e.x,e.y,e.z); continue; }
+    if(!scaffoldCleanupSafe(e,cell)) continue;
+    if(await digScaffold(e,token,reason)) cleaned++;
+  }
+  return cleaned;
+}
+function chunkDigCells(chunkX,chunkZ,yTop,yBottom){
+  const cells=[];
+  for(let y=yTop;y>=yBottom;y--){
+    for(let rz=0;rz<16;rz++){
+      const z=chunkZ*16+rz;
+      const xs=[]; for(let rx=0;rx<16;rx++) xs.push(chunkX*16+rx);
+      if(rz%2===0) xs.reverse(); // east-first snake: bot enters from east water column
+      for(const x of xs) cells.push({x,y,z});
+    }
+  }
+  return cells;
+}
+function openPitCells(xMin,xMax,zMin,zMax,yTop,yBottom){
+  const cells=[];
+  for(let y=yTop;y>=yBottom;y--){
+    let row=0;
+    for(let z=zMin;z<=zMax;z++,row++){
+      const xs=[]; for(let x=xMin;x<=xMax;x++) xs.push(x);
+      if(row%2) xs.reverse();
+      for(const x of xs) cells.push({x,y,z});
+    }
+  }
+  return cells;
+}
+let waterColumnCache={at:0,cols:{}};
+let waterFailCooldown={at:0,targetY:null,x:0,y:0,z:0};
+async function waterVerticalMove(targetY,token){ recordOpt('waterVerticalCall');
+  if(!bot.entity?.position) return {ok:false,error:'no position'};
+  if(Date.now()-waterFailCooldown.at<20000&&waterFailCooldown.targetY===targetY&&Math.hypot(bot.entity.position.x-waterFailCooldown.x,bot.entity.position.z-waterFailCooldown.z)<3&&Math.abs(bot.entity.position.y-waterFailCooldown.y)<3){
+    recordOpt('waterVerticalCooldownSkip');
+    return {ok:false,error:'water vertical cooldown',y:bot.entity.position.y};
+  }
+  if(Math.abs(targetY-bot.entity.position.y)<=3) return {ok:true,reason:'small height diff',y:bot.entity.position.y};
+  const up=targetY>bot.entity.position.y;
+  const failedCols=new Set();
+  for(let segment=0;segment<6;segment++){
+    throwIfCancelled(token);
+    const p=bot.entity.position;
+    if(Math.abs(p.y-targetY)<=1.2) break;
+    let waters=[];
+    try{ waters=bot.findBlocks({matching:b=>b&&(b.name==='water'||b.name==='bubble_column'),maxDistance:32,count:2000})||[]; }catch(_){}
+    if(!waters.length) return {ok:false,error:'no nearby water',y:p.y};
+    const cols=new Map();
+    for(const w of waters){
+      const k=w.x+','+w.z;
+      if(!cols.has(k)) cols.set(k,{x:w.x,z:w.z,ys:[]});
+      cols.get(k).ys.push(w.y);
+    }
+    // findBlocks can truncate before the known pit water columns; scan the
+    // whole pit-edge rectangle directly.  A column whose water resumes above
+    // a stone plug is NOT continuous: -178,258 has water at y64 but stone at
+    // y62..63, which trapped the bot at y60.2.  Rank by the contiguous run
+    // that contains/near the bot's current height, not by min/max water Y.
+    const knownWaterList=[];
+    for(let kx=-180;kx<=-176;kx++) for(let kz=255;kz<=260;kz++) knownWaterList.push([kx,kz]);
+    if(!waterColumnCache.at||Date.now()-waterColumnCache.at>10000){
+      waterColumnCache={at:Date.now(),cols:{}};
+      for(const [kx,kz] of knownWaterList){
+        const ys=[];
+        for(let y=-64;y<=72;y++){ const b=bot.blockAt(new Vec3(kx,y,kz)); if(b&&(b.name==='water'||b.name==='bubble_column')) ys.push(y); }
+        if(ys.length) waterColumnCache.cols[kx+','+kz]=ys;
+      }
+      recordOpt('waterColumnScan');
+    } else recordOpt('waterColumnCacheHit');
+    for(const [k,ys] of Object.entries(waterColumnCache.cols)){
+      const [kx,kz]=k.split(',').map(Number);
+      cols.set(k,{x:kx,z:kz,ys:[...ys]});
+    }
+    const knownWater=new Set(knownWaterList.map(([x,z])=>x+','+z));
+    const candidates=[...cols.values()].map(c=>{
+      c.ys=[...new Set(c.ys)].sort((a,b)=>a-b);
+      c.minY=c.ys[0]; c.maxY=c.ys[c.ys.length-1];
+      const runs=[];
+      for(const y of c.ys){
+        const last=runs[runs.length-1];
+        if(last&&y===last.max+1) last.max=y;
+        else runs.push({min:y,max:y});
+      }
+      runs.sort((a,b)=>{
+        const da=p.y<a.min?a.min-p.y:p.y>a.max?p.y-a.max:0;
+        const db=p.y<b.min?b.min-p.y:p.y>b.max?p.y-b.max:0;
+        return da-db||(b.max-b.min)-(a.max-a.min);
+      });
+      const run=runs[0]||{min:c.minY,max:c.maxY};
+      c.contiguousMin=run.min; c.contiguousMax=run.max;
+      c.blockedAbove=blockName(new Vec3(c.x,run.max+1,c.z));
+      c.blockedBelow=blockName(new Vec3(c.x,run.min-1,c.z));
+      c.hd=Math.hypot(p.x-(c.x+0.5),p.z-(c.z+0.5));
+      c.nearCurrent=run.min<=p.y+2&&run.max>=p.y-2;
+      c.extension=up?run.max:-run.min;
+      c.reaches=up?run.max>=targetY-3:run.min<=targetY+2;
+      c.blocked=up?isSolid(c.blockedAbove):isSolid(c.blockedBelow);
+      return c;
+    }).filter(c=>(c.hd<=28||knownWater.has(c.x+','+c.z))&&c.nearCurrent&&!failedCols.has(c.x+','+c.z)&&(c.reaches||(up?c.contiguousMax>p.y+1:c.contiguousMin<p.y-1)));
+    candidates.sort((a,b)=>(Number(b.reaches)-Number(a.reaches))||(Number(a.blocked)-Number(b.blocked))||((b.extension-b.hd*1.5)-(a.extension-a.hd*1.5))||(Number(knownWater.has(b.x+','+b.z))-Number(knownWater.has(a.x+','+a.z)))||(a.hd-b.hd));
+    const best=candidates[0];
+    if(!best){ if(up&&p.y>=targetY-4.5) break; return {ok:false,error:'no continuous water column extending toward target',y:p.y}; }
+    const segmentTarget=up?Math.min(targetY,best.contiguousMax+0.8):Math.max(targetY,best.contiguousMin);
+    apEvent('water-vertical',`segment ${segment} column ${best.x},${best.z} y ${p.y.toFixed(1)}->${segmentTarget} target ${targetY} contiguous ${best.contiguousMin}..${best.contiguousMax} blockedAbove=${best.blockedAbove} blockedBelow=${best.blockedBelow}`);
+    // Reach the column: pathfind around bedrock/scaffold at the bottom, then swim to centre.
+    const approachDist=Math.hypot(bot.entity.position.x-(best.x+0.5),bot.entity.position.z-(best.z+0.5));
+    const feetNow=blockName(bot.entity.position.floored());
+    const inWaterNow=['water','bubble_column'].includes(feetNow);
+    if(approachDist>1.5&&!inWaterNow&&approachDist>3.5){
+      try{ await gotoPos(best.x+0.5,Math.min(bot.entity.position.y,segmentTarget),best.z+0.5,0.8,20000,token); }catch(e){ throwIfCancelled(token); apEvent('water-vertical-approach-fail',best.x+','+best.z+' '+String(e.message||e)); }
+      clearControls();
+    }
+    const centreDeadline=Date.now()+10000;
+    while(Date.now()<centreDeadline&&Math.hypot(bot.entity.position.x-(best.x+0.5),bot.entity.position.z-(best.z+0.5))>0.45){
+      throwIfCancelled(token);
+      const q=bot.entity.position;
+      await bot.lookAt(new Vec3(best.x+0.5,q.y+(up?1.5:-1),best.z+0.5),true).catch(()=>{});
+      bot.setControlState('forward',true);
+      bot.setControlState('jump',up);
+      bot.setControlState('sneak',!up);
+      bot.setControlState('sprint',false);
+      await new Promise(r=>setTimeout(r,200));
+    }
+    const deadline=Date.now()+60000;
+    const segmentStartY=bot.entity.position.y;
+    let bestProgress=0,lastProgressAt=Date.now();
+    while(Date.now()<deadline){
+      throwIfCancelled(token);
+      const q=bot.entity.position;
+      if(Math.abs(q.y-segmentTarget)<=1.0) break;
+      if(up?q.y>segmentTarget+1:q.y<segmentTarget-1) break;
+      const progress=up?q.y-segmentStartY:segmentStartY-q.y;
+      if(progress>bestProgress+0.3){ bestProgress=progress; lastProgressAt=Date.now(); }
+      if(Date.now()-lastProgressAt>12000) break;
+      await bot.lookAt(new Vec3(best.x+0.5,q.y+(up?2:-2),best.z+0.5),true).catch(()=>{});
+      bot.setControlState('forward',Math.hypot(q.x-(best.x+0.5),q.z-(best.z+0.5))>0.25);
+      bot.setControlState('jump',up);
+      bot.setControlState('sneak',!up);
+      bot.setControlState('sprint',false);
+      await new Promise(r=>setTimeout(r,250));
+    }
+    clearControls();
+    if(Math.abs(bot.entity.position.y-targetY)<=1.2) break;
+    if(up&&bot.entity.position.y>=targetY-3.5) break;
+    if(!up&&bot.entity.position.y<targetY-6){ apEvent('water-vertical-overshoot','y '+bot.entity.position.y.toFixed(1)+' target '+targetY); break; }
+    if(up&&bot.entity.position.y>targetY+6){ apEvent('water-vertical-overshoot','y '+bot.entity.position.y.toFixed(1)+' target '+targetY); break; }
+    const centreDist=Math.hypot(bot.entity.position.x-(best.x+0.5),bot.entity.position.z-(best.z+0.5));
+    if(centreDist>1.2&&(up?bot.entity.position.y<p.y+2:bot.entity.position.y>p.y-2)){
+      failedCols.add(best.x+','+best.z);
+      apEvent('water-vertical-column-unreachable',best.x+','+best.z+' dist '+centreDist.toFixed(1)+' y '+bot.entity.position.y.toFixed(1));
+      continue;
+    }
+    const netProgress=up?bot.entity.position.y-p.y:p.y-bot.entity.position.y;
+    if(netProgress<2&&Math.abs(bot.entity.position.y-segmentTarget)>2){
+      failedCols.add(best.x+','+best.z);
+      apEvent('water-vertical-column-no-progress',best.x+','+best.z+' net '+netProgress.toFixed(1)+' y '+bot.entity.position.y.toFixed(1));
+      continue;
+    }
+  }
+  clearControls();
+  // At the top, stand on solid footing before any horizontal target movement.
+  if(up&&bot.entity.position.y>=targetY-4.5){
+    const p=bot.entity.position;
+    const stands=[];
+    for(let dx=-3;dx<=3;dx++) for(let dz=-3;dz<=3;dz++){
+      if(!dx&&!dz) continue;
+      const fx=Math.floor(p.x)+dx,fz=Math.floor(p.z)+dz;
+      for(const fy of [Math.round(targetY)-2,Math.round(targetY)-1,Math.round(targetY),Math.round(targetY)+1,Math.round(targetY)+2]){
+        const floor=bot.blockAt(new Vec3(fx,fy-1,fz));
+        if(!floor||floor.boundingBox!=='block') continue;
+        if(!['air','cave_air'].includes(blockName(new Vec3(fx,fy,fz)))) continue;
+        if(!['air','cave_air'].includes(blockName(new Vec3(fx,fy+1,fz)))) continue;
+        stands.push({x:fx+0.5,y:fy,z:fz+0.5,dist:Math.hypot(p.x-(fx+0.5),p.z-(fz+0.5))+Math.abs(fy-targetY)});
+        break;
+      }
+    }
+    stands.sort((a,b)=>a.dist-b.dist);
+    for(const st of stands.slice(0,4)){
+      try{ await gotoPos(st.x,st.y,st.z,0.5,12000,token); }catch(e){ throwIfCancelled(token); }
+      if(bot.entity.position.y>=st.y-1&&Math.hypot(bot.entity.position.x-st.x,bot.entity.position.z-st.z)<1.2){
+        apEvent('water-vertical-footing',st.x+','+st.y+','+st.z);
+        break;
+      }
+      if(bot.entity.position.y<targetY-4) break;
+    }
+  }
+  const y=bot.entity.position.y;
+  const ok=up?y>=targetY-3.5:Math.abs(y-targetY)<=2.5;
+  if(!ok) waterFailCooldown={at:Date.now(),targetY,x:bot.entity.position.x,y,z:bot.entity.position.z};
+  return {ok,y,error:ok?undefined:'water vertical move did not reach target height'};
+}
+function chunkDigPickaxe(){
+  const picks=bot.inventory.items().filter(i=>i.name.endsWith('_pickaxe')).map(i=>{
+    const max=i.maxDurability||0, used=i.durabilityUsed||0;
+    return {item:i,remaining:max?max-used:9999};
+  }).sort((a,b)=>b.remaining-a.remaining);
+  return picks[0]||null;
+}
+async function chunkDigChestTrip(chestPos,token,reason){
+  if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'chest-trip:'+reason,updatedAt:Date.now()});
+  if(!chestPos) return {ok:false,error:'no chest configured'};
+  if(Array.isArray(chestPos)){
+    const deposited={},withdrawn={}; let last=null;
+    for(const cp of chestPos){
+      const r=await chunkDigChestTrip(cp,token,reason); last=r;
+      for(const [k,v] of Object.entries(r.deposited||{})) deposited[k]=(deposited[k]||0)+v;
+      for(const [k,v] of Object.entries(r.withdrawn||{})) withdrawn[k]=(withdrawn[k]||0)+v;
+      if(r.ok) return {ok:true,deposited,withdrawn,chest:cp};
+      if(Object.keys(deposited).length&&(bot.inventory.emptySlotCount?bot.inventory.emptySlotCount():0)>6) return {ok:true,deposited,withdrawn,chest:cp,partial:true};
+      if(!/chest full|approach failed|chest block not found/.test(String(r.error||''))) break;
+    }
+    return {ok:false,error:last?.error||'upper chest deposit failed',deposited,withdrawn};
+  }
+  if(Math.abs(chestPos.y-bot.entity.position.y)>3){
+    const wr=await waterVerticalMove(chestPos.y,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
+    apEvent('chunk-dig-water-to-chest',JSON.stringify(wr));
+  }
+  if(bot.entity.position.y<chestPos.y-1){
+    const stair=await chunkDigStairRecovery(token,chestPos.y,[-1,0]).catch(e=>{throwIfCancelled(token);return false;});
+    apEvent('chunk-dig-chest-stair-exit',String(stair)+' y '+bot.entity.position.y.toFixed(1)+' target '+chestPos.y);
+    await cleanupScaffolds(token,{limit:8,olderThanMs:0,reason:'chest-exit-crossed'}).catch(e=>{throwIfCancelled(token);});
+  }
+  const center=new Vec3(chestPos.x+0.5,chestPos.y+0.5,chestPos.z+0.5);
+  // stand adjacent to chest
+  let approached=bot.entity.position.distanceTo(center)<=4.5;
+  if(!approached&&chestPos.y>=68&&bot.entity.position.y>=63){
+    // North ground (y=66, z=255) is solid, but from the water-exit footing
+    // (-174.5,66,262.5) the direct waypoint (-178,66,255) crosses the pit
+    // and pathfinding makes no progress.  First stay on the solid east edge,
+    // go north to z=255, and only then head west along the north ground.
+    const allWaypoints=[[-175.5,66,262.5],[-175.5,66,255.5],[-178,66,255],[-186,66,255],[-194,66,255],[chestPos.x+0.5,66,255.5]];
+    // Route runs east->west; if stair recovery already brought the bot west
+    // of a waypoint, going back east crosses the pit and causes falls.
+    const waypoints=allWaypoints.filter(([wx,wy,wz],i)=>i===allWaypoints.length-1||bot.entity.position.x>wx+1);
+    apEvent("chunk-dig-chest-north-route-plan","from "+bot.entity.position.x.toFixed(1)+","+bot.entity.position.y.toFixed(1)+","+bot.entity.position.z.toFixed(1)+" waypoints "+waypoints.length+"/"+allWaypoints.length);
+    for(const [wx,wy,wz] of waypoints){
+      throwIfCancelled(token);
+      if(Math.hypot(bot.entity.position.x-wx,bot.entity.position.z-wz)<1.5) continue;
+      try{ await gotoPos(wx,wy,wz,0.8,12000,token); }catch(e){ throwIfCancelled(token); apEvent('chunk-dig-chest-north-route-fail',wx+','+wy+','+wz+' '+String(e.message||e)); }
+      apEvent('chunk-dig-chest-north-route',wx+','+wy+','+wz+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
+      if(bot.entity.position.y<60) break;
+    }
+    if(bot.entity.position.distanceTo(center)<=4.5) approached=true;
+  }
+  if(!approached){
+    for(const [dx,dz,dy] of [[0,-3,-2],[1,-3,-2],[-1,-3,-2],[0,-4,-2],[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[1,1,0],[-1,-1,0]]){
+      throwIfCancelled(token);
+      try{ await gotoPos(chestPos.x+dx+0.5,chestPos.y+dy,chestPos.z+dz+0.5,0.7,20000,token); }catch(e){ throwIfCancelled(token); }
+      if(bot.entity.position.distanceTo(center)<=4.5){ approached=true; break; }
+    }
+  }
+  if(!approached){
+    // Existing terrain / ladder / water only; never pillar with placed blocks.
+    try{ await gotoPos(chestPos.x-2.5,chestPos.y,chestPos.z+0.5,0.7,30000,token); }catch(e){ throwIfCancelled(token); }
+    if(bot.entity.position.distanceTo(center)<=4.5) approached=true;
+    for(const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,-1]]){
+      throwIfCancelled(token);
+      try{ await gotoPos(chestPos.x+dx+0.5,chestPos.y,chestPos.z+dz+0.5,0.7,20000,token); }catch(e){ throwIfCancelled(token); }
+      if(bot.entity.position.distanceTo(center)<=4.5){ approached=true; break; }
+    }
+  }
+  if(!approached){
+    const deadline=Date.now()+25000;
+    while(Date.now()<deadline&&bot.entity.position.distanceTo(center)>4.5){
+      throwIfCancelled(token);
+      directMoveToward({x:center.x,y:bot.entity.position.y,z:center.z},false);
+      await new Promise(r=>setTimeout(r,250));
+    }
+    clearControls();
+    if(bot.entity.position.distanceTo(center)<=4.5) approached=true;
+  }
+  if(!approached) return {ok:false,error:'chest approach failed'};
+  const block=bot.blockAt(new Vec3(chestPos.x,chestPos.y,chestPos.z));
+  if(!block||!['chest','trapped_chest','barrel'].includes(block.name)) return {ok:false,error:'chest block not found: '+(block?block.name:'null')};
+  await bot.lookAt(center,true);
+  const chest=await withTimeout(bot.openChest(block),8000,'open chunk chest');
+  const deposited={}, withdrawn={}; let chestFull=false;
+  try{
+    const keepNames=new Set(['netherite_pickaxe','diamond_pickaxe','iron_pickaxe','stone_pickaxe','wooden_pickaxe','golden_pickaxe','netherite_shovel','diamond_shovel','iron_shovel','stone_shovel','netherite_sword','diamond_sword','iron_sword','stone_sword','netherite_axe','diamond_axe','iron_axe','stone_axe']); let keptFood=0;
+    for(const item of [...bot.inventory.items()]){
+      throwIfCancelled(token);
+      if(keepNames.has(item.name)) continue;
+      if(FOOD_ITEM_NAMES.includes(item.name)){
+        const keep=Math.max(0,Math.min(item.count,64-keptFood));
+        keptFood+=keep;
+        if(keep>=item.count) continue;
+        const move=item.count-keep;
+        try{ await chest.deposit(item.type,null,move); }
+        catch(e){ if(/destination full/i.test(String(e.message||e))){ apEvent('chunk-dig-chest-full',item.name); chestFull=true; continue; } throw e; }
+        deposited[item.name]=(deposited[item.name]||0)+move;
+        continue;
+      }
+      let move=item.count;
+      try{ await chest.deposit(item.type,null,move); }
+      catch(e){ if(/destination full/i.test(String(e.message||e))){ apEvent('chunk-dig-chest-full',item.name); chestFull=true; continue; } throw e; }
+      deposited[item.name]=(deposited[item.name]||0)+move;
+    }
+    // withdraw a spare pickaxe / food if needed
+    const pick=chunkDigPickaxe();
+    if(!pick||pick.remaining<=20){
+      const spare=chest.containerItems().find(i=>i.name.endsWith('_pickaxe'));
+      if(spare){ await chest.withdraw(spare.type,null,1); withdrawn[spare.name]=1; }
+    }
+    const foodHave=FOOD_ITEM_NAMES.reduce((a,n)=>a+itemCount(n),0);
+    if(foodHave<8){
+      for(const name of ['cooked_beef','bread','baked_potato','cooked_porkchop']){
+        const it=chest.containerItems().find(i=>i.name===name);
+        if(it){ const take=Math.min(it.count,16-foodHave); await chest.withdraw(it.type,null,take); withdrawn[name]=take; break; }
+      }
+    }
+  } finally { try{chest.close();}catch(_){} }
+  apEvent('chunk-dig-chest',reason+' deposited '+JSON.stringify(deposited)+' withdrawn '+JSON.stringify(withdrawn)+(chestFull?' chestFull':''));
+  if(chestFull&&!Object.keys(deposited).length){
+    try{ { const text='保管チェストがいっぱいです。持ち物いっぱいのまま掘削を続けます。空けるか次の保管先を!付きで教えてください。'; bot.chat(text); console.log('minecraft-chat-sent',JSON.stringify({time:new Date().toISOString(),message:text})); } }catch(_){}
+    return {ok:false,error:'chest full',deposited,withdrawn};
+  }
+  return {ok:true,deposited,withdrawn};
+}
+async function chunkDigScaffoldEscape(token,cell){
+  // Hard no-scaffold rule: never place escape/bridge/stair blocks.
+  return false;
+}
+let ladderCache={at:0,list:[]};
+async function chunkDigLadderClimb(token,targetY){
+  recordOpt('ladderClimbCall');
+  let ladders=[];
+  if(Date.now()-ladderCache.at<15000&&ladderCache.list.length){ ladders=ladderCache.list; recordOpt('ladderCacheHit'); }
+  else { try{ ladders=bot.findBlocks({matching:b=>b&&b.name==="ladder",maxDistance:48,count:300})||[]; }catch(_){} ladderCache={at:Date.now(),list:ladders}; }
+  if(!ladders.length) return {ok:false,error:"no ladder"};
+  const cols=new Map();
+  for(const p of ladders){ const k=p.x+","+p.z; if(!cols.has(k)) cols.set(k,[]); cols.get(k).push(p); }
+  const p0=bot.entity.position;
+  const candidates=[...cols.values()].map(ps=>({x:ps[0].x,z:ps[0].z,minY:Math.min(...ps.map(p=>p.y)),maxY:Math.max(...ps.map(p=>p.y)),dist:Math.hypot(p0.x-(ps[0].x+0.5),p0.z-(ps[0].z+0.5))}))
+    .filter(c=>c.maxY>=targetY&&c.minY<=p0.y+2).sort((a,b)=>a.dist-b.dist);
+  if(!candidates.length) return {ok:false,error:"no ladder reaching target"};
+  const c=candidates[0];
+  const baseBlock=bot.blockAt(new Vec3(c.x,Math.max(c.minY,Math.floor(p0.y)),c.z));
+  const facing=baseBlock?.getProperties?.().facing;
+  const support={west:[1,0],east:[-1,0],south:[0,-1],north:[0,1]}[facing]||[1,0];
+  apEvent("chunk-dig-ladder","column "+c.x+","+c.z+" y "+c.minY+".."+c.maxY+" facing "+facing+" target "+targetY);
+  const base={x:c.x-support[0]+0.5,y:Math.max(c.minY,p0.y),z:c.z-support[1]+0.5};
+  autopilot.plan=planAStar(base);
+  const baseDeadline=Date.now()+8000;
+  while(Date.now()<baseDeadline&&Math.hypot(bot.entity.position.x-base.x,bot.entity.position.z-base.z)>0.45){
+    throwIfCancelled(token);
+    directMoveToward(base,false);
+    await new Promise(r=>setTimeout(r,200));
+  }
+  clearControls();
+  if(Math.hypot(bot.entity.position.x-base.x,bot.entity.position.z-base.z)>0.75) return {ok:false,error:"ladder base unreachable",x:c.x,z:c.z,y:bot.entity.position.y};
+  apEvent("chunk-dig-ladder-base","pos "+bot.entity.position.x.toFixed(1)+","+bot.entity.position.y.toFixed(1)+","+bot.entity.position.z.toFixed(1));
+  const deadline=Date.now()+30000;
+  let lastY=bot.entity.position.y,lastMove=Date.now();
+  while(Date.now()<deadline&&bot.entity.position.y<targetY){
+    throwIfCancelled(token);
+    const q=bot.entity.position;
+    if(q.y>lastY+0.3){ lastY=q.y; lastMove=Date.now(); }
+    if(Date.now()-lastMove>6000) break;
+    await bot.lookAt(new Vec3(c.x+0.5+support[0],q.y+2,c.z+0.5+support[1]),true).catch(()=>{});
+    bot.setControlState("forward",true);
+    bot.setControlState("jump",Date.now()-lastMove>2500);
+    bot.setControlState("sprint",false);
+    await new Promise(r=>setTimeout(r,250));
+  }
+  clearControls();
+  // Step onto footing at top before moving to target.
+  if(bot.entity.position.y>=targetY-1){
+    for(const [dx,dz] of [[support[0],support[1]],[1,0],[-1,0],[0,1],[0,-1]]){
+      const fx=c.x+dx,fz=c.z+dz;
+      const floor=bot.blockAt(new Vec3(fx,targetY-1,fz));
+      if(floor&&floor.boundingBox==="block"&&["air","cave_air"].includes(blockName(new Vec3(fx,targetY,fz)))){
+        try{ await gotoPos(fx+0.5,targetY,fz+0.5,0.5,15000,token); }catch(e){ throwIfCancelled(token); }
+        break;
+      }
+    }
+  }
+  return {ok:bot.entity.position.y>=targetY-1,x:c.x,z:c.z,minY:c.minY,maxY:c.maxY,y:bot.entity.position.y};
+}
+
+async function chunkDigStairRecovery(token,targetY,preferDir=null){
+  if(!bot.entity?.position||bot.entity.position.y>=targetY-1) return true;
+  if(bot.food<=14){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-existing-step-eat',r.ate+' food '+bot.food); }
+  throwIfCancelled(token);
+  const ladder=await chunkDigLadderClimb(token,targetY).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
+  apEvent('chunk-dig-existing-ladder-result',JSON.stringify(ladder));
+  if(ladder.ok||bot.entity.position.y>=targetY-1) return true;
+  const dirs=[[1,0],[-1,0],[0,1],[0,-1]];
+  const startY=bot.entity.position.y;
+  const visited=new Map();
+  const passable=n=>['air','cave_air'].includes(n);
+  const lavaNear=pos=>[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]].some(d=>blockName(pos.offset(d[0],d[1],d[2]))==='lava');
+  for(let step=0;step<112&&bot.entity.position.y<targetY-1;step++){
+    throwIfCancelled(token);
+    if(bot.food<=14){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-existing-step-eat',r.ate+' food '+bot.food); }
+    if(bot.entity.position.y<startY-3){ apEvent('chunk-dig-existing-step-abort-drop','y '+startY.toFixed(1)+'->'+bot.entity.position.y.toFixed(1)); clearControls(); return false; }
+    const bp=bot.entity.position.floored();
+    const beforeY=bot.entity.position.y;
+    const ordered=preferDir?[preferDir,[0,-1],[1,0],[0,1],[-1,0]].filter((d,i,a)=>a.findIndex(e=>e[0]===d[0]&&e[1]===d[1])===i):dirs.slice(step%4).concat(dirs.slice(0,step%4));
+    let moved=false;
+    for(const [dx,dz] of ordered){
+      throwIfCancelled(token);
+      const tx=bp.x+dx,tz=bp.z+dz,ty=bp.y;
+      if(tx<-212||tx>-173||tz<252||tz>275) continue;
+      const stepPos=new Vec3(tx,ty,tz);
+      const stepBlock=bot.blockAt(stepPos);
+      if(!stepBlock||stepBlock.boundingBox!=='block'||['lava','water','bubble_column'].includes(stepBlock.name)) continue;
+      if(stepBlock.name!=='barrel'&&isProtectedBlock(stepBlock)) continue;
+      if(lavaNear(stepPos)) continue;
+      if(!passable(blockName(new Vec3(tx,ty+1,tz)))||!passable(blockName(new Vec3(tx,ty+2,tz)))) continue;
+      const stepStart={x:bot.entity.position.x,y:bot.entity.position.y,z:bot.entity.position.z};
+      await bot.lookAt(new Vec3(tx+0.5,ty+1,tz+0.5),true).catch(()=>{});
+      bot.setControlState('forward',true); bot.setControlState('jump',true); bot.setControlState('sprint',false);
+      for(let tick=0;tick<16;tick++){
+        throwIfCancelled(token);
+        await new Promise(r=>setTimeout(r,100));
+        const q=bot.entity.position;
+        if(q.y>=beforeY+0.8&&Math.hypot(q.x-(tx+0.5),q.z-(tz+0.5))<=0.55) break;
+        if(q.y<beforeY-1.2) break;
+        if(Math.hypot(q.x-stepStart.x,q.z-stepStart.z)>1.8) break;
+      }
+      clearControls();
+      if(bot.entity.position.y<beforeY-1.2){ apEvent('chunk-dig-existing-step-abort-route','pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1)); return false; }
+      if(bot.entity.position.y>=beforeY+0.8){ moved=true; break; }
+    }
+    apEvent('chunk-dig-existing-step','y '+beforeY.toFixed(1)+'->'+bot.entity.position.y.toFixed(1)+' target '+targetY);
+    if(moved){
+      await cleanupScaffolds(token,{limit:8,olderThanMs:0,reason:'existing-step-crossed'}).catch(e=>{throwIfCancelled(token);});
+      continue;
+    }
+    let sidestepped=false;
+    for(const [dx,dz] of dirs){
+      throwIfCancelled(token);
+      const tx=bp.x+dx,tz=bp.z+dz;
+      const key=tx+','+bp.y+','+tz;
+      if((visited.get(key)||0)>=2) continue;
+      if(!passable(blockName(new Vec3(tx,bp.y,tz)))||!passable(blockName(new Vec3(tx,bp.y+1,tz)))) continue;
+      const below=bot.blockAt(new Vec3(tx,bp.y-1,tz));
+      if(!below||below.boundingBox!=='block'||['lava','water','bubble_column'].includes(below.name)) continue;
+      if(below.name!=='barrel'&&isProtectedBlock(below)) continue;
+      visited.set(key,(visited.get(key)||0)+1);
+      try{ await gotoPos(tx+0.5,bp.y,tz+0.5,0.45,4000,token); }catch(e){ throwIfCancelled(token); }
+      clearControls();
+      if(Math.hypot(bot.entity.position.x-(tx+0.5),bot.entity.position.z-(tz+0.5))<0.8&&bot.entity.position.y>=beforeY-1.2){ sidestepped=true; break; }
+    }
+    if(!sidestepped){
+      if(targetY-bot.entity.position.y>8){
+        const dugOut=await chunkDigDigOutStep(token).catch(e=>{throwIfCancelled(token);return false;});
+        apEvent('chunk-dig-digout-result',String(dugOut)+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
+        if(dugOut) continue;
+      }
+      return false;
+    }
+  }
+  return bot.entity.position.y>=targetY-1;
+}
+// Deep-fall trench escape: dig adjacent existing blocks (feet+head) to tunnel
+// toward the east pit / water elevator.  No placement, no protected blocks,
+// no bedrock, no lava-adjacent, stays inside the west chunk bounds.
+async function chunkDigDigOutStep(token){
+  const bp=bot.entity.position.floored();
+  const dirs=[[1,0],[0,-1],[0,1],[-1,0]];
+  for(const [dx,dz] of dirs){
+    throwIfCancelled(token);
+    const tx=bp.x+dx,tz=bp.z+dz;
+    if(tx<-208||tx>-193||tz<256||tz>271) continue;
+    const feetPos=new Vec3(tx,bp.y,tz),headPos=new Vec3(tx,bp.y+1,tz),floorPos=new Vec3(tx,bp.y-1,tz);
+    const floor=bot.blockAt(floorPos);
+    if(!floor||floor.boundingBox!=='block'||['lava','water','bubble_column'].includes(floor.name)) continue;
+    let bad=false;
+    for(const pos of [feetPos,headPos]){
+      const b=bot.blockAt(pos);
+      if(!b||b.name==='bedrock'||b.name==='lava'||b.name==='water'||b.name==='bubble_column') { bad=true; break; }
+      if(b.name!=='barrel'&&isProtectedBlock(b)) { bad=true; break; }
+      for(const d of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]]){
+        if(blockName(pos.offset(d[0],d[1],d[2]))==='lava'){ bad=true; break; }
+      }
+      if(bad) break;
+    }
+    if(bad) continue;
+    const feetBlock=bot.blockAt(feetPos),headBlock=bot.blockAt(headPos);
+    if(['air','cave_air'].includes(feetBlock.name)&&['air','cave_air'].includes(headBlock.name)) continue; // sidestep handles open cells
+    try{
+      for(const pos of [headPos,feetPos]){
+        const b=bot.blockAt(pos);
+        if(b&&!['air','cave_air'].includes(b.name)){
+          await equipToolFor(b);
+          await bot.lookAt(pos.offset(0.5,0.5,0.5),true).catch(()=>{});
+          await safeDig(b,token);
+          apEvent('chunk-dig-digout',b.name+' at '+pos.x+','+pos.y+','+pos.z);
+          recordOpt('digOutBlock');
+        }
+      }
+    }catch(e){ throwIfCancelled(token); apEvent('chunk-dig-digout-fail',tx+','+bp.y+','+tz+' '+String(e.message||e)); continue; }
+    try{ await gotoPos(tx+0.5,bp.y,tz+0.5,0.45,4000,token); }catch(e){ throwIfCancelled(token); }
+    clearControls();
+    if(Math.hypot(bot.entity.position.x-(tx+0.5),bot.entity.position.z-(tz+0.5))<0.8&&bot.entity.position.y>=bp.y-1.2) return true;
+    directMoveToward(new Vec3(tx+0.5,bp.y,tz+0.5),false);
+    await new Promise(r=>setTimeout(r,700)); clearControls();
+    if(Math.hypot(bot.entity.position.x-(tx+0.5),bot.entity.position.z-(tz+0.5))<0.8&&bot.entity.position.y>=bp.y-1.2) return true;
+  }
+  return false;
+}
+async function chunkDigFallRecovery(token,targetY){
+  if(!bot.entity?.position||bot.entity.position.y>=targetY-1) return true;
+  const fallStartY=bot.entity.position.y; recordOpt('fallRecoveryCall');
+  apEvent('chunk-dig-fall-recovery','no-scaffold y '+bot.entity.position.y.toFixed(1)+' -> '+targetY);
+  if(bot.food<=14){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-fall-eat',r.ate+' food '+bot.food); }
+  throwIfCancelled(token);
+  let wr=await waterVerticalMove(targetY,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
+  apEvent('chunk-dig-fall-water-first',JSON.stringify(wr));
+  if(bot.entity.position.y>=targetY-1) return true;
+  let ladder=await chunkDigLadderClimb(token,targetY).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
+  apEvent('chunk-dig-fall-ladder',JSON.stringify(ladder));
+  if(ladder.ok||bot.entity.position.y>=targetY-1) return true;
+  const stair=await chunkDigStairRecovery(token,targetY).catch(e=>{throwIfCancelled(token);return false;});
+  apEvent('chunk-dig-existing-step-result',String(stair)+' y '+bot.entity.position.y.toFixed(1));
+  if(stair||bot.entity.position.y>=targetY-1) return true;
+  const yAfterFirstRound=bot.entity.position.y;
+  if(yAfterFirstRound<=fallStartY+0.5&&targetY-yAfterFirstRound>8){
+    // No vertical progress at all: repeating water/ladder only burns time.
+    // One dig-out tunnel attempt toward the east pit, then give up fast.
+    let dugOut=false;
+    for(let i=0;i<24&&bot.entity.position.x<-193;i++){
+      dugOut=await chunkDigDigOutStep(token).catch(e=>{throwIfCancelled(token);return false;});
+      if(!dugOut) break;
+    }
+    apEvent('chunk-dig-fall-digout',String(dugOut)+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
+    if(bot.entity.position.x>=-194){
+      wr=await waterVerticalMove(targetY,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
+      apEvent('chunk-dig-fall-water-after-digout',JSON.stringify(wr));
+      if(bot.entity.position.y>=targetY-1) return true;
+    }
+    recordOptFailure('recovery-incomplete zero-progress');
+    apEvent('chunk-dig-no-scaffold-recovery-incomplete','y '+bot.entity.position.y.toFixed(1)+' target '+targetY+' zero-progress early exit');
+    return false;
+  }
+  if(bot.food<=14){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-fall-eat',r.ate+' food '+bot.food); }
+  wr=await waterVerticalMove(targetY,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
+  apEvent('chunk-dig-fall-water',JSON.stringify(wr));
+  if(bot.entity.position.y>=targetY-1) return true;
+  ladder=await chunkDigLadderClimb(token,targetY).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
+  apEvent('chunk-dig-fall-ladder-retry',JSON.stringify(ladder));
+  const ok=ladder.ok||bot.entity.position.y>=targetY-1;
+  if(!ok) apEvent('chunk-dig-no-scaffold-recovery-incomplete','y '+bot.entity.position.y.toFixed(1)+' target '+targetY+' water/ladder/existing terrain only');
+  return ok;
+}
+
+async function chunkDigDescendScaffold(token,targetY,cell){
+  // Hard no-scaffold rule: descending may use water, ladders, existing
+  // terrain, or digging an existing stair; never placed scaffold floors.
+  return false;
+}
+
+async function chunkDigDescendStair(token,targetY,cell){
+  if(!bot.entity?.position||bot.entity.position.y<=targetY) return true;
+  const minX=Math.floor(cell.x/16)*16,maxX=minX+15,minZ=Math.floor(cell.z/16)*16,maxZ=minZ+15;
+  const protectedForDig=(b)=>!!b&&b.name!=="barrel"&&isProtectedBlock(b);
+  const lavaNear=(pos)=>[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]].some(d=>blockName(pos.offset(d[0],d[1],d[2]))==="lava");
+  for(let step=0;step<40&&bot.entity.position.y>targetY;step++){
+    throwIfCancelled(token);
+    const bp=bot.entity.position.floored(); const beforeY=bot.entity.position.y; let moved=false;
+    const toward=[Math.sign(cell.x-bp.x),Math.sign(cell.z-bp.z)];
+    const dirs=[[1,0],[-1,0],[0,1],[0,-1]].sort((a,b)=>(b[0]*toward[0]+b[1]*toward[1])-(a[0]*toward[0]+a[1]*toward[1]));
+    for(const [dx,dz] of dirs){
+      throwIfCancelled(token);
+      const tx=bp.x+dx,tz=bp.z+dz;
+      if(tx<minX-1||tx>maxX+1||tz<minZ-1||tz>maxZ+1) continue;
+      const below=bot.blockAt(new Vec3(tx,bp.y-2,tz));
+      if(!below||below.boundingBox!=="block"||below.name==="lava") continue;
+      const positions=[new Vec3(tx,bp.y+1,tz),new Vec3(tx,bp.y,tz),new Vec3(tx,bp.y-1,tz)];
+      let bad=false;
+      for(const pos of positions){
+        const b=bot.blockAt(pos);
+        if(!b||protectedForDig(b)||b.name==="lava"||lavaNear(pos)){ bad=true; break; }
+      }
+      if(bad) continue;
+      try{
+        for(const pos of positions){
+          const b=bot.blockAt(pos);
+          if(b&&!["air","cave_air","water"].includes(b.name)){
+            await equipToolFor(b);
+            await bot.lookAt(pos.offset(0.5,0.5,0.5),true).catch(()=>{});
+            await safeDig(b,token);
+            apEvent("chunk-dig-descend-dig",b.name+" at "+pos.x+","+pos.y+","+pos.z);
+          }
+        }
+      }catch(e){ throwIfCancelled(token); apEvent("chunk-dig-descend-fail",tx+","+bp.y+","+tz+" "+String(e.message||e)); continue; }
+      try{ await gotoPos(tx+0.5,bp.y-1,tz+0.5,0.45,5000,token); }catch(e){ throwIfCancelled(token); }
+      clearControls();
+      if(bot.entity.position.y<=beforeY-0.8){ moved=true; break; }
+      directMoveToward(new Vec3(tx+0.5,bp.y-1,tz+0.5),false);
+      await new Promise(r=>setTimeout(r,900)); clearControls();
+      if(bot.entity.position.y<=beforeY-0.8){ moved=true; break; }
+    }
+    apEvent("chunk-dig-descend-stair","y "+beforeY.toFixed(1)+"->"+bot.entity.position.y.toFixed(1)+" target "+targetY);
+    if(!moved) return false;
+  }
+  return bot.entity.position.y<=targetY+1;
+}
+
+
+async function chunkDigBridgeToward(token,cell){
+  if(!bot.entity?.position) return false;
+  const startDist=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5));
+  const passable=n=>['air','cave_air'].includes(n);
+  const lavaNear=pos=>[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]].some(d=>blockName(pos.offset(d[0],d[1],d[2]))==='lava');
+  for(let step=0;step<40;step++){
+    throwIfCancelled(token);
+    if(bot.food<=14){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-existing-route-eat',r.ate+' food '+bot.food); }
+    const bp=bot.entity.position.floored();
+    const dist=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5));
+    if(dist<=3.5) break;
+    const dx=cell.x-bp.x,dz=cell.z-bp.z;
+    const dirs=[[1,0],[-1,0],[0,1],[0,-1]].sort((a,b)=>(b[0]*Math.sign(dx)+b[1]*Math.sign(dz))-(a[0]*Math.sign(dx)+a[1]*Math.sign(dz)));
+    let moved=false;
+    for(const [mx,mz] of dirs){
+      if(!mx&&!mz) continue;
+      throwIfCancelled(token);
+      const tx=bp.x+mx,tz=bp.z+mz;
+      const feet=new Vec3(tx,bp.y,tz),head=new Vec3(tx,bp.y+1,tz),floor=new Vec3(tx,bp.y-1,tz);
+      const fb=bot.blockAt(floor);
+      if(!fb||fb.boundingBox!=='block'||['lava','water','bubble_column'].includes(fb.name)) continue;
+      if(fb.name!=='barrel'&&isProtectedBlock(fb)) continue;
+      if(lavaNear(floor)) continue;
+      if(!passable(blockName(feet))||!passable(blockName(head))) continue;
+      const before={x:bot.entity.position.x,y:bot.entity.position.y,z:bot.entity.position.z};
+      const beforeDist=Math.hypot(before.x-(cell.x+0.5),before.z-(cell.z+0.5));
+      try{ await gotoPos(tx+0.5,bp.y,tz+0.5,0.45,2500,token); }catch(e){ throwIfCancelled(token); }
+      clearControls();
+      const closer=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5))<beforeDist-0.3&&bot.entity.position.y>=before.y-1.2;
+      if(closer){ moved=true; break; }
+      if(Math.hypot(bot.entity.position.x-before.x,bot.entity.position.z-before.z)>2.5||bot.entity.position.y<before.y-1.2){
+        apEvent('chunk-dig-existing-route-abort','routed away/fell pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
+        return false;
+      }
+      directMoveToward(new Vec3(tx+0.5,bp.y,tz+0.5),false);
+      await new Promise(r=>setTimeout(r,700)); clearControls();
+      if(Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5))<beforeDist-0.3&&bot.entity.position.y>=before.y-1.2){ moved=true; break; }
+    }
+    apEvent('chunk-dig-existing-route','dist '+dist.toFixed(1)+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
+    if(moved) await cleanupScaffolds(token,{limit:8,olderThanMs:0,cell,reason:'existing-route-crossed'}).catch(e=>{throwIfCancelled(token);});
+    if(!moved) break;
+  }
+  const endDist=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5));
+  return Math.abs(bot.entity.position.y-(cell.y+1))<=4 && (endDist<=4.2||endDist<startDist-1);
+}
+
+async function chunkDigSkill(sk,token){
+  const p=sk.params||{};
+  const chunkX=p.chunkX??0, chunkZ=p.chunkZ??0;
+  const yTop=p.yTop??0, yBottom=p.yBottom??yTop;
+  const maxBlocks=p.maxBlocks||256;
+  const chestPos=(autopilot.memory?.chunkDigNoChest||fs.existsSync('no_chest.flag'))?null:(p.chest||null);
+  const bounds=p.bounds?{
+    xMin:Math.min(p.bounds.xMin,p.bounds.xMax),xMax:Math.max(p.bounds.xMin,p.bounds.xMax),
+    zMin:Math.min(p.bounds.zMin,p.bounds.zMax),zMax:Math.max(p.bounds.zMin,p.bounds.zMax)
+  }:null;
+  const cells=bounds?openPitCells(bounds.xMin,bounds.xMax,bounds.zMin,bounds.zMax,yTop,yBottom):chunkDigCells(chunkX,chunkZ,yTop,yBottom);
+  let st=chunkDigLoadState();
+  const sameJob=st&&st.chunkX===chunkX&&st.chunkZ===chunkZ&&st.yTop===yTop&&st.yBottom===yBottom&&JSON.stringify(st.bounds||null)===JSON.stringify(bounds);
+  if(!sameJob||p.reset) st={chunkX,chunkZ,bounds,yTop,yBottom,nextIndex:0,dug:0,skipped:0,hazards:[],chestTrips:0,startedAt:new Date().toISOString(),runs:0};
+  st.runs=(st.runs||0)+1;
+  const runStart=Date.now(); let dugThisRun=0, skippedThisRun=0, stuck=0, scaffoldRetryIndex=-1, scaffoldRetryCount=0, chestTripCooldownUntil=0, bridgeRetryIndex=-1, bridgeRetryCount=0, fallRecoveryFailures=0;
+  chunkDigRuntime={chunkX,chunkZ,yTop,yBottom,target:null,block:null,phase:'starting',nextIndex:st.nextIndex,total:cells.length,updatedAt:Date.now()};
+  const finish=(status,reason)=>{
+    chunkDigRuntime={chunkX,chunkZ,yTop,yBottom,target:cells[Math.min(st.nextIndex,cells.length-1)]||null,block:null,phase:status+': '+reason,nextIndex:st.nextIndex,total:cells.length,updatedAt:Date.now()};
+    st.lastRunSec=Math.round((Date.now()-runStart)/1000);
+    st.lastDugThisRun=dugThisRun; st.lastSkippedThisRun=skippedThisRun;
+    st.complete=st.nextIndex>=cells.length;
+    chunkDigSaveState(st);
+    sk.status=status; sk.reason=reason;
+    sk.progress=Math.min(1,st.nextIndex/Math.max(1,cells.length));
+    sk.detail=JSON.stringify({chunk:[chunkX,chunkZ],bounds,y:[yTop,yBottom],nextIndex:st.nextIndex,total:cells.length,dug:st.dug,skipped:st.skipped,dugThisRun,skippedThisRun,chestTrips:st.chestTrips,complete:st.complete,sec:st.lastRunSec,optFailures:optMetrics.failures,blocksPerMin:st.lastRunSec?Math.round(dugThisRun/st.lastRunSec*600)/10:0});
+    decisionLog('chunk-dig',sk.detail+' '+reason);
+  };
+  chunkDigSaveState(st);
+  await cleanupScaffolds(token,{limit:24,olderThanMs:0,reason:'start-no-scaffold'}).catch(e=>{throwIfCancelled(token);});
+  while(st.nextIndex<cells.length&&dugThisRun<maxBlocks){
+    throwIfCancelled(token);
+    // Batch-skip cells that need no movement at all (air/fluid/bedrock/
+    // protected/lava-adjacent) without the full per-cell overhead.
+    {
+      let batch=0;
+      while(st.nextIndex<cells.length&&batch<256){
+        const pc=cells[st.nextIndex]; const pb=bot.blockAt(new Vec3(pc.x,pc.y,pc.z));
+        if(!pb) break;
+        if(['air','cave_air','water','lava'].includes(pb.name)){ recordOpt('digSkip:empty'); }
+        else if(pb.name==='bedrock'||['chest','trapped_chest','crafting_table','furnace'].includes(pb.name)||pb.name.endsWith('_bed')||pb.name.endsWith('_door')){ recordOpt('digSkip:protected'); recordOptFailure('hazard protected'); }
+        else {
+          let lavaAdj=false;
+          for(const [dx,dy,dz] of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]]){
+            if(blockName(new Vec3(pc.x+dx,pc.y+dy,pc.z+dz))==='lava'){ lavaAdj=true; break; }
+          }
+          if(lavaAdj&&pb.name!=='barrel'){ recordOpt('digSkip:lava'); recordOptFailure('hazard lava'); }
+          else break;
+        }
+        st.nextIndex++; st.skipped++; skippedThisRun++; batch++;
+      }
+      if(batch){ if(st.nextIndex%32<batch) chunkDigSaveState(st); continue; }
+    }
+    if(bot.entity.position.y<=yBottom-2){ const recovered=await chunkDigFallRecovery(token,yBottom+1); if(!recovered){ fallRecoveryFailures++; apEvent("chunk-dig-fall-recovery-incomplete","y "+bot.entity.position.y.toFixed(1)+' failures '+fallRecoveryFailures+' no-scaffold water/ladder/existing terrain only'); chunkDigSaveState(st); if(fallRecoveryFailures>=3){ try{ recordException('no-scaffold-recovery-incomplete','major',{y:bot.entity.position.y,targetY:yBottom+1,chunk:[chunkX,chunkZ],nextIndex:st.nextIndex},{key:'no-scaffold-recovery',cooldownMs:3600000}); }catch(_){} finish('failed','no-scaffold recovery incomplete: water/ladder/existing terrain could not return to layer'); return; } await new Promise(r=>setTimeout(r,1000)); continue; } fallRecoveryFailures=0; }
+    const cell=cells[st.nextIndex];
+    const pos=new Vec3(cell.x,cell.y,cell.z);
+    const block=bot.blockAt(pos);
+    chunkDigRuntime={chunkX,chunkZ,yTop,yBottom,target:{...cell},block:block?.name||null,phase:'checking-target',nextIndex:st.nextIndex,total:cells.length,updatedAt:Date.now()};
+    if(!block){ apEvent("chunk-dig-unloaded-cell",cell.x+","+cell.y+","+cell.z+" pos "+bot.entity.position.x.toFixed(1)+","+bot.entity.position.y.toFixed(1)+","+bot.entity.position.z.toFixed(1)); await new Promise(r=>setTimeout(r,3000)); continue; }
+    if(['air','cave_air','water','lava'].includes(block.name)){ st.nextIndex++; st.skipped++; skippedThisRun++; if(st.nextIndex%32===0) chunkDigSaveState(st); continue; }
+    // hazards / protected
+    let hazard=null;
+    for(const [dx,dy,dz] of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]]){
+      const n=blockName(pos.offset(dx,dy,dz));
+      if(n==='lava'){ hazard=n; break; }
+    }
+    const barrelAllowed=block.name==='barrel'&&hazard!=='lava'; if((hazard&&!barrelAllowed)||block.name==='bedrock'||['chest','trapped_chest','crafting_table','furnace'].includes(block.name)||block.name.endsWith('_bed')||block.name.endsWith('_door')){
+      st.hazards=[...(st.hazards||[]),{...cell,block:block.name,hazard:hazard||'protected'}].slice(-50);
+      st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st); continue;
+    }
+    // hostile check: retreat to chest / stop with resume state
+    const threat=nearestThreat();
+    if(threat&&threat.position.distanceTo(bot.entity.position)<=6){
+      const dist=threat.position.distanceTo(bot.entity.position);
+      apEvent('chunk-dig-defense',threat.name+' dist '+dist.toFixed(1)+' hp '+bot.health);
+      try{
+        await bot.lookAt(threat.position.offset(0,1.2,0),true);
+        if(dist<=4.5){ try{ bot.attack(threat); }catch(_){ try{bot.swingArm('right');}catch(__){} } }
+        await new Promise(r=>setTimeout(r,650));
+        clearControls();
+      }catch(e){ throwIfCancelled(token); }
+      if(bot.health<=10){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-eat-low-hp',r.ate+' hp '+bot.health+' food '+bot.food); }
+      if(bot.health<=6){
+        chunkDigSaveState(st);
+        finish('failed','hostile nearby and low hp: '+threat.name+' hp '+bot.health+' (resume state saved)');
+        return;
+      }
+      continue;
+    }
+    // eat
+    if(bot.food<=14){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-eat',r.ate+' food '+bot.food); }
+    // inventory full -> chest trip
+    const empty=bot.inventory.emptySlotCount?bot.inventory.emptySlotCount():9;
+    let forceDeposit=false;
+    try{ if(fs.existsSync('force_deposit.json')){ forceDeposit=true; fs.unlinkSync('force_deposit.json'); } }catch(_){}
+    if((forceDeposit||empty<=2)&&chestPos&&Date.now()>=chestTripCooldownUntil){
+      if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'chest-trip',updatedAt:Date.now()});
+      const r=await chunkDigChestTrip(chestPos,token,'inventory-full');
+      st.chestTrips++; chunkDigSaveState(st);
+      if(!r.ok){
+        const chestFull=/chest full/i.test(String(r.error||''));
+        chestTripCooldownUntil=Date.now()+(chestFull?1800000:600000);
+        apEvent(chestFull?'chunk-dig-chest-full-continue':'chunk-dig-chest-failed-continue','deposit failed; continue digging with full inventory: '+r.error);
+      }
+    }
+    // tool check / swap
+    let pick=chunkDigPickaxe();
+    if((!pick||pick.remaining<=10)&&chestPos){
+      const r=await chunkDigChestTrip(chestPos,token,'pickaxe-swap');
+      st.chestTrips++; chunkDigSaveState(st);
+      pick=chunkDigPickaxe();
+      if(!r.ok||!pick||pick.remaining<=10){ finish('failed','no usable pickaxe (chest swap failed)'); return; }
+    }
+    if(!pick){ finish('failed','no pickaxe'); return; }
+    // move adjacent (stand on same layer surface, dig from side; never dig own floor)
+    const center=pos.offset(0.5,0.5,0.5);
+    if(bot.entity.position.y<=cell.y-2){ const recovered=await chunkDigFallRecovery(token,cell.y+1).catch(e=>{throwIfCancelled(token);return false;}); apEvent("chunk-dig-below-cell-recovery",String(recovered)+" y "+bot.entity.position.y.toFixed(1)+" target "+(cell.y+1)); }
+    const horizToCell=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5));
+    if(horizToCell>8&&bot.entity.position.x>chunkX*16+15&&bot.entity.position.y>cell.y+9){
+      // Bot is east of the west pit (usually in the east water column).
+      // Bridging at layer height across the open east pit fails placement in
+      // bubble water and skips solid cells. Go up the water elevator, walk
+      // on the surface to above the west chunk, then descend on scaffold.
+      if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'surface-route-to-cell',updatedAt:Date.now()});
+      if(bot.entity.position.y<63){
+        const wr=await waterVerticalMove(64,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
+        apEvent('chunk-dig-surface-water',JSON.stringify(wr)+' y '+bot.entity.position.y.toFixed(1));
+      }
+      if(bot.entity.position.y>=60){
+        const northWaypoints=[[-186,66,255],[-194,66,255],[-200,66,255]];
+        for(const [wx,wy,wz] of northWaypoints){
+          throwIfCancelled(token);
+          if(bot.entity.position.x<=wx+1&&wz===255) continue;
+          if(Math.hypot(bot.entity.position.x-wx,bot.entity.position.z-wz)<1.5) continue;
+          try{ await gotoPos(wx,wy,wz,0.8,15000,token); }catch(e){ throwIfCancelled(token); apEvent('chunk-dig-surface-north-fail',wx+','+wy+','+wz+' '+String(e.message||e)); }
+          apEvent('chunk-dig-surface-north',wx+','+wy+','+wz+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
+          if(bot.entity.position.y<60) break;
+        }
+      }
+      if(bot.entity.position.y>=60&&bot.entity.position.x>chunkX*16+8){
+        const bridged=await chunkDigBridgeToward(token,{x:chunkX*16+8,y:Math.floor(bot.entity.position.y)-1,z:chunkZ*16}).catch(e=>{throwIfCancelled(token);return false;});
+        apEvent('chunk-dig-surface-bridge',String(bridged)+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
+      }
+      const stages=[[chunkX*16+8.5,chunkZ*16-0.5]];
+      for(const [stageX,stageZ] of stages){
+        if(bot.entity.position.y<=cell.y+9||bot.entity.position.y<60) break;
+        try{ await gotoPos(stageX,66,stageZ,1.2,30000,token); }catch(e){ throwIfCancelled(token); apEvent('chunk-dig-surface-goto-fail',String(e.message||e)); }
+        clearControls();
+        apEvent('chunk-dig-surface-stage','pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1)+' stage '+stageX+',66,'+stageZ);
+        if(bot.entity.position.y>cell.y+9){
+          let descended=await chunkDigDescendStair(token,cell.y+1,cell).catch(e=>{throwIfCancelled(token);return false;});
+          apEvent('chunk-dig-surface-descend-existing-result',String(descended)+' y '+bot.entity.position.y.toFixed(1)+' target '+(cell.y+1));
+          if(descended||bot.entity.position.y<=cell.y+9) break;
+        }
+      }
+      if(bot.entity.position.y>cell.y+9){ apEvent('chunk-dig-skip','surface-descend-failed '+cell.x+','+cell.y+','+cell.z+' y '+bot.entity.position.y.toFixed(1)); st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st); continue; }
+      if(Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5))>8&&bot.entity.position.x>chunkX*16+15){
+        apEvent('chunk-dig-surface-retry','cell '+cell.x+','+cell.y+','+cell.z+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
+        await new Promise(r=>setTimeout(r,1000));
+        continue;
+      }
+    }else if(bot.entity.position.y>cell.y+9&&horizToCell<32){
+      // Above the pit near the cell (e.g. just deposited at the upper chest):
+      // descend on scaffold toward the cell instead of detouring to the east
+      // water column, which dropped the bot back to the pit bottom.
+      if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'descend-to-cell',updatedAt:Date.now()});
+      const wr=await waterVerticalMove(cell.y+1,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
+      apEvent('chunk-dig-descend-water',JSON.stringify(wr)+' y '+bot.entity.position.y.toFixed(1)+' target '+(cell.y+1));
+      if(bot.entity.position.y>cell.y+1){
+        const descended=await chunkDigDescendStair(token,cell.y+1,cell).catch(e=>{throwIfCancelled(token);return false;});
+        apEvent('chunk-dig-descend-result',String(descended)+' y '+bot.entity.position.y.toFixed(1)+' target '+(cell.y+1));
+      }
+    }else if(Math.abs(cell.y-bot.entity.position.y)>4){
+      if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'water-vertical-to-cell',updatedAt:Date.now()});
+      const wr=await waterVerticalMove(cell.y+1,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
+      apEvent('chunk-dig-water-to-cell',JSON.stringify(wr));
+      if(bot.entity.position.y>cell.y+1){
+        let descended=await chunkDigDescendStair(token,cell.y+1,cell).catch(e=>{throwIfCancelled(token);return false;});
+        apEvent('chunk-dig-descend-result',String(descended)+' y '+bot.entity.position.y.toFixed(1)+' target '+(cell.y+1));
+      }
+    }
+    // Far from the cell at layer height (e.g. east water column): bridge across
+    // the pit first instead of pathfinding stands across open air and falling.
+    if(Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5))>6&&Math.abs(bot.entity.position.y-(cell.y+1))<=4){
+      if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'existing-route-to-cell',updatedAt:Date.now()});
+      const bridged=await chunkDigBridgeToward(token,cell).catch(e=>{throwIfCancelled(token);return false;});
+      apEvent('chunk-dig-existing-route-to-cell',String(bridged)+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
+      if(!bridged){ if(bridgeRetryIndex!==st.nextIndex){bridgeRetryIndex=st.nextIndex;bridgeRetryCount=0;} bridgeRetryCount++; if(bridgeRetryCount>=2){ apEvent('chunk-dig-skip','existing-route-failed '+cell.x+','+cell.y+','+cell.z); st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st); continue; } }
+    }
+    if(bot.entity.position.distanceTo(center)>4.2||Math.floor(bot.entity.position.x)===cell.x&&Math.floor(bot.entity.position.z)===cell.z){
+      const stands=[];
+      for(const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1],[2,0],[-2,0],[0,2],[0,-2],[1,1],[-1,-1],[1,-1],[-1,1],[3,0],[-3,0],[0,3],[0,-3],[2,1],[2,-1],[-2,1],[-2,-1],[1,2],[1,-2],[-1,2],[-1,-2],[2,2],[-2,-2],[2,-2],[-2,2]]){
+        const fx=cell.x+dx, fz=cell.z+dz;
+        for(const fy of [cell.y+1,cell.y+2]){
+          const floor=bot.blockAt(new Vec3(fx,fy-1,fz));
+          if(!floor||floor.boundingBox!=='block'||['water','lava'].includes(floor.name)) continue;
+          if(!['air','cave_air'].includes(blockName(new Vec3(fx,fy,fz)))) continue;
+          if(!['air','cave_air'].includes(blockName(new Vec3(fx,fy+1,fz)))) continue;
+          stands.push({x:fx+0.5,y:fy,z:fz+0.5,dist:bot.entity.position.distanceTo(new Vec3(fx+0.5,fy,fz+0.5))});
+          break;
+        }
+      }
+      stands.sort((a,b)=>(a.dist-b.dist)||(Math.abs(a.y-(cell.y+1))-Math.abs(b.y-(cell.y+1))));
+      let moved=false;
+      if(!stands.length){
+        // Early skip: no standable cell around the target at all.
+        stuck++; st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st);
+        recordOpt('digSkip:no-stand'); recordOptFailure('unreachable no-stand');
+        apEvent('chunk-dig-skip','unreachable-no-stand '+cell.x+','+cell.y+','+cell.z); continue;
+      }
+      for(const s2 of stands.slice(0,3)){
+        throwIfCancelled(token);
+        const gotoTimeout=Math.min(4500,2000+Math.round(s2.dist*300));
+        try{ await gotoPos(s2.x,s2.y,s2.z,0.7,gotoTimeout,token); }catch(e){ throwIfCancelled(token); }
+        if(bot.entity.position.distanceTo(center)<=4.2&&!(Math.floor(bot.entity.position.x)===cell.x&&Math.floor(bot.entity.position.z)===cell.z)){ moved=true; break; }
+      }
+      if(!moved){
+        if(scaffoldRetryIndex!==st.nextIndex){scaffoldRetryIndex=st.nextIndex;scaffoldRetryCount=0;}
+        const horizDist=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5));
+        const maxRetry=horizDist>8?1:2;
+        if(scaffoldRetryCount<maxRetry){
+          scaffoldRetryCount++;
+          let recovered=false;
+          if(scaffoldRetryCount===1&&horizDist>4.2&&Math.abs(bot.entity.position.y-(cell.y+1))<=4){
+            recovered=await chunkDigBridgeToward(token,cell).catch(e=>{throwIfCancelled(token);return false;});
+            apEvent('chunk-dig-unreachable-existing-route',cell.x+','+cell.y+','+cell.z+' attempt '+scaffoldRetryCount+' ok='+recovered+' pos='+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
+          }else if(bot.entity.position.y<cell.y+1){
+            recovered=await chunkDigFallRecovery(token,cell.y+1).catch(e=>{throwIfCancelled(token);return false;});
+            apEvent('chunk-dig-unreachable-water-ladder',cell.x+','+cell.y+','+cell.z+' attempt '+scaffoldRetryCount+' ok='+recovered+' y='+bot.entity.position.y.toFixed(1));
+          }else if(bot.entity.position.y>cell.y+1){
+            const wr=await waterVerticalMove(cell.y+1,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
+            recovered=bot.entity.position.y<=cell.y+4;
+            if(!recovered) recovered=await chunkDigDescendStair(token,cell.y+1,cell).catch(e=>{throwIfCancelled(token);return false;});
+            apEvent('chunk-dig-unreachable-descend-existing',cell.x+','+cell.y+','+cell.z+' attempt '+scaffoldRetryCount+' ok='+recovered+' water='+JSON.stringify(wr)+' y='+bot.entity.position.y.toFixed(1));
+          }else{
+            recovered=await chunkDigBridgeToward(token,cell).catch(e=>{throwIfCancelled(token);return false;});
+            apEvent('chunk-dig-unreachable-existing-route',cell.x+','+cell.y+','+cell.z+' attempt '+scaffoldRetryCount+' ok='+recovered);
+          }
+          if(recovered||scaffoldRetryCount<maxRetry) continue;
+        }
+        stuck++; st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st); recordOpt('digSkip:unreachable'); recordOptFailure('unreachable-no-scaffold'); apEvent('chunk-dig-skip','unreachable-no-scaffold '+cell.x+','+cell.y+','+cell.z); continue;
+      }
+    }
+    await equipToolFor(block);
+    // re-check block after moving
+    const block2=bot.blockAt(pos);
+    if(!block2||['air','cave_air'].includes(block2.name)){ st.nextIndex++; st.skipped++; skippedThisRun++; continue; }
+    try{
+      await bot.lookAt(center,true);
+      await safeDig(block2,token);
+    }catch(e){
+      throwIfCancelled(token);
+      stuck++; apEvent('chunk-dig-fail',cell.x+','+cell.y+','+cell.z+' '+block2.name+' '+String(e.message||e));
+      st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st); continue;
+    }
+    if(['air','cave_air'].includes(blockName(pos))){ st.dug++; dugThisRun++; recordOpt('digDug'); }
+    else { st.skipped++; skippedThisRun++; }
+    st.nextIndex++;
+    if(st.nextIndex%32===0) chunkDigSaveState(st);
+    sk.progress=Math.min(1,st.nextIndex/cells.length);
+    sk.detail='chunk dig '+st.nextIndex+'/'+cells.length+' dug '+st.dug+' y '+cell.y;
+    // pickup drops occasionally
+    if(dugThisRun%32===0) await pickupNearby(token).catch(e=>{throwIfCancelled(token);});
+    if(st.nextIndex%16===0) await cleanupScaffolds(token,{limit:4,olderThanMs:0,cell:cells[st.nextIndex]||cell,reason:"periodic-no-scaffold"}).catch(e=>{throwIfCancelled(token);});
+  }
+  await cleanupScaffolds(token,{limit:64,olderThanMs:0,reason:"layer-end-no-scaffold"}).catch(e=>{throwIfCancelled(token);});
+  await pickupNearby(token).catch(e=>{throwIfCancelled(token);});
+  if(chestPos&&(bot.inventory.emptySlotCount?bot.inventory.emptySlotCount():9)<=6){
+    const r=await chunkDigChestTrip(chestPos,token,'run-end-deposit');
+    if(r.ok) st.chestTrips++;
+  }
+  finish('succeeded',st.nextIndex>=cells.length?'chunk range complete':'maxBlocks reached; resume state saved');
 }
 
 // ===== Skill layer (ROS 2 Action equivalent) =====
@@ -2723,13 +4806,18 @@ const SKILL_DEFS=[
  {name:'gather_stone',desc:'丸石を集める',params:{count:24}},
  {name:'craft_tools',desc:'石道具・かまどを作る',params:{}},
  {name:'make_bed',desc:'羊毛3個でベッド作成・設置',params:{}},
+ {name:'build_house',desc:'ベッド・チェストを壊さず閉鎖空間の家を作る',params:{}},
+ {name:'build_stairs',desc:'ドア南側に恒久階段を作る',params:{}},
  {name:'deposit_chest',desc:'貴重品・羊毛をチェストへ預ける',params:{items:['white_wool']}},
+ {name:'plant_saplings',desc:'拠点近くに苗木を植えて木材源を作る',params:{count:4}},
+ {name:'flatten_ground',desc:'余裕時の低優先整地: ドア前・階段南・帰宅経路の窪地を埋め突出自然ブロックのみ除去。家/階段/ベッド/チェスト/作業台/植林/畑は保護',params:{maxBlocks:12}},
  {name:'mine_iron',desc:'鉄を掘る',params:{count:24}},
  {name:'build_gate',desc:'ネザーゲート作成・点火',params:{}},
  {name:'enter_nether',desc:'ネザーに入ってモンスターを倒す',params:{}},
  {name:'sleep',desc:'ベッドで寝る',params:{}},
  {name:'eat',desc:'食事する',params:{}},
  {name:'goto',desc:'指定地点へ移動',params:{x:0,y:0,z:0}},
+ {name:'chunk_dig',desc:'指定チャンク16x16を層ごと掘削。y範囲・最大ブロック数・チェスト保管・食事・ツルハシ交換・中断再開',params:{chunkX:0,chunkZ:0,yTop:0,yBottom:0,maxBlocks:64,chest:null,reset:false}},
 ];
 function skillProgress(sk){
   if(!sk) return sk;
@@ -2760,6 +4848,7 @@ function skillProgress(sk){
 }
 function runSkill(name,params={}){
   const def=SKILL_DEFS.find(d=>d.name===name); if(!def) return {ok:false,error:'unknown skill',skills:SKILL_DEFS.map(d=>d.name)};
+  if(name==='chunk_dig'&&!params.autoNext){ autopilot.memory.chunkDigAuto=true; saveAutopilotState(); }
   const safe=isSafeSkill(name);
   if(!safe) emergencyController('run-skill-check');
   const retry=retryInfo(name);
@@ -2797,8 +4886,8 @@ function runSkill(name,params={}){
   try{
     let task=null;
     if(name==='go_home') task=add('home',{});
-    else if(name==='hunt_sheep') task=add('hunt',{names:['sheep'],count:mergedParams.count||1,searchRadius:mergedParams.searchRadius||32,nearHomeOnly:mergedParams.nearHomeOnly!==false,recovery:!!mergedParams.recovery});
-    else if(name==='hunt_food') task=add('hunt',{names:['sheep','pig','cow','chicken'],count:mergedParams.count||2,searchRadius:mergedParams.searchRadius||32,nearHomeOnly:mergedParams.nearHomeOnly!==false,recovery:!!mergedParams.recovery});
+    else if(name==='hunt_sheep') task=add('hunt',{names:['sheep'],count:mergedParams.count||1,searchRadius:mergedParams.searchRadius||32,nearHomeOnly:mergedParams.nearHomeOnly!==false,recovery:!!mergedParams.recovery,maxDistance:mergedParams.maxDistance});
+    else if(name==='hunt_food') task=add('hunt',{names:['sheep','pig','cow','chicken'],count:mergedParams.count||2,searchRadius:mergedParams.searchRadius||32,nearHomeOnly:mergedParams.nearHomeOnly!==false,recovery:!!mergedParams.recovery,maxDistance:mergedParams.maxDistance});
     else if(name==='goto') task=add('goto',{x:mergedParams.x,y:mergedParams.y,z:mergedParams.z,range:mergedParams.range??2});
     else if(name==='sleep') task=add('home',{});
     else if(name==='eat'){
@@ -2821,50 +4910,571 @@ function runSkill(name,params={}){
   saveAutopilotState();
   return {ok:true,skill:skillProgress(sk)};
 }
+function chestInsideHouse(){ const c=autopilot.memory.chest; if(!c||!autopilot.home) return false; const plan=housePlan(); return c.x>plan.minX&&c.x<plan.maxX&&c.z>plan.minZ&&c.z<plan.maxZ&&c.y>=plan.wallMinY&&c.y<=plan.wallMaxY; }
+async function ensureInteriorChest(token){
+  if(chestInsideHouse()&&chestBlockExists()) return autopilot.memory.chest;
+  if(!houseStatus().complete) return null;
+  const planks=Object.entries(invMap()).filter(([k])=>k.endsWith('_planks')).reduce((a,[,v])=>a+v,0);
+  if(!itemCount('chest')&&planks>=8) await craftItem('chest',1,undefined,token);
+  if(!itemCount('chest')) return null;
+  const plan=housePlan();
+  const spots=[{x:plan.minX+1,y:plan.wallMinY,z:plan.minZ+1},{x:plan.minX+1,y:plan.wallMinY,z:plan.maxZ-1},{x:plan.maxX-1,y:plan.wallMinY,z:plan.minZ+1}];
+  for(const spot of spots){
+    throwIfCancelled(token);
+    if(!['air','cave_air'].includes(blockName(new Vec3(spot.x,spot.y,spot.z)))) continue;
+    try{
+      if(!isInsideHouse()) await gotoPos(plan.door.x+0.35,plan.door.y,plan.maxZ-1.5,0.8,20000,token);
+      const r=await placeItemAt('chest',spot.x,spot.y,spot.z);
+      if(r.ok&&blockName(new Vec3(spot.x,spot.y,spot.z))==='chest'){
+        autopilot.memory.chest={...spot}; autopilot.memory.storage={...spot};
+        autopilot.memory.chestContents=[]; autopilot.memory.chestCheckedAt=new Date(Date.now()+9*3600*1000).toISOString().replace('Z','+09:00');
+        apEvent('chest-interior',spot.x+','+spot.y+','+spot.z); saveAutopilotState();
+        return autopilot.memory.chest;
+      }
+    }catch(e){ throwIfCancelled(token); console.log('interior chest place fail',spot,String(e.message||e)); }
+  }
+  return null;
+}
+function chestBlockExists(){
+  const c=autopilot.memory.chest; if(!c||!bot.entity?.position) return false;
+  const b=bot.blockAt(new Vec3(c.x,c.y,c.z));
+  return !!b&&['chest','trapped_chest','barrel'].includes(b.name);
+}
+async function ensureChestPlaced(token){
+  if(chestBlockExists()) return autopilot.memory.chest;
+  const planks=Object.entries(invMap()).filter(([k])=>k.endsWith('_planks')).reduce((a,[,v])=>a+v,0);
+  if(!itemCount('chest')&&planks>=8) await craftItem('chest',1,undefined,token);
+  if(!itemCount('chest')) throw new Error('missing materials planks='+planks+' chest replacement needs 8 planks');
+  const spots=[];
+  if(autopilot.memory.chest) spots.push(autopilot.memory.chest);
+  if(autopilot.home) for(const [dx,dz] of [[0,6],[1,6],[-1,6],[2,5],[-2,5],[0,7],[3,2],[-3,2],[2,-2],[-2,-2]]) spots.push({x:autopilot.home.x+dx,y:autopilot.home.y-1,z:autopilot.home.z+dz});
+  let last=null;
+  for(const spot of spots){
+    throwIfCancelled(token);
+    try{
+      if(bot.entity.position.distanceTo(new Vec3(spot.x+0.5,spot.y,spot.z+0.5))>3.5){
+        try{ await gotoPos(spot.x+0.5,spot.y,spot.z+0.5,2,8000,token); }catch(e){ throwIfCancelled(token); }
+      }
+      const r=await placeItemAt('chest',spot.x,spot.y,spot.z);
+      if(r.ok&&blockName(new Vec3(spot.x,spot.y,spot.z))==='chest'){
+        autopilot.memory.chest={x:spot.x,y:spot.y,z:spot.z}; autopilot.memory.storage={...autopilot.memory.chest};
+        autopilot.memory.chestContents=[]; autopilot.memory.chestCheckedAt=new Date().toISOString();
+        apEvent('chest-replaced', spot.x+','+spot.y+','+spot.z); saveAutopilotState();
+        return autopilot.memory.chest;
+      }
+    }catch(e){ last=e; }
+  }
+  throw new Error('unreachable chest placement: '+String(last?.message||last||'no spot'));
+}
+
+const FOOD_ITEM_NAMES=['cooked_mutton','cooked_porkchop','cooked_beef','cooked_chicken','cooked_rabbit','bread','baked_potato','golden_carrot','carrot','apple','beetroot','sweet_berries','mutton','porkchop','beef','chicken','rabbit','cod','salmon'];
+function chestContentsMap(){ const m={}; for(const i of (autopilot.memory.chestContents||[])) m[i.name]=(m[i.name]||0)+i.count; return m; }
+async function openKnownChest(token){
+  throwIfCancelled(token);
+  if(!chestBlockExists()) return null;
+  const c=autopilot.memory.chest;
+  const center=new Vec3(c.x+0.5,c.y+0.5,c.z+0.5);
+  const chestBlock0=bot.blockAt(new Vec3(c.x,c.y,c.z));
+  if(bot.entity.position.distanceTo(center)>4.5||!chestBlock0||!bot.canSeeBlock(chestBlock0)){
+    const spots=[];
+    for(const dy of [-1,0,1]) for(const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1],[2,0],[-2,0],[0,2],[0,-2]]){
+      const feet=new Vec3(c.x+dx,c.y+dy,c.z+dz);
+      const floor=bot.blockAt(feet.offset(0,-1,0));
+      if(!collectPassableName(blockName(feet))||!collectPassableName(blockName(feet.offset(0,1,0)))) continue;
+      if(!floor||floor.boundingBox!=='block'||floor.name.endsWith('_leaves')||floor.name.endsWith('_log')) continue;
+      spots.push({x:feet.x+0.5,y:feet.y,z:feet.z+0.5,dist:bot.entity.position.distanceTo(feet.offset(0.5,0,0.5))});
+    }
+    spots.sort((a,b)=>a.dist-b.dist);
+    let approached=false,lastError=null;
+    for(const spot of spots.slice(0,8)){
+      throwIfCancelled(token);
+      try{ await gotoPos(spot.x,spot.y,spot.z,1,15000,token); }catch(e){ throwIfCancelled(token); lastError=e; }
+      const cb=bot.blockAt(new Vec3(c.x,c.y,c.z)); if(bot.entity.position.distanceTo(center)<=4.5&&cb&&bot.canSeeBlock(cb)){ approached=true; break; }
+    }
+    const cb2=bot.blockAt(new Vec3(c.x,c.y,c.z)); if(!approached&&(bot.entity.position.distanceTo(center)>4.5||!cb2||!bot.canSeeBlock(cb2))) throw lastError||new Error('chest approach failed: not visible/reachable');
+  }
+  throwIfCancelled(token);
+  const block=bot.blockAt(new Vec3(c.x,c.y,c.z));
+  if(!block||!['chest','trapped_chest','barrel'].includes(block.name)) return null;
+  await bot.lookAt(center,true);
+  return {pos:c,chest:await withTimeout(bot.openChest(block),8000,'open chest')};
+}
+function recordChestContents(chest,pos){
+  const agg={}; for(const i of chest.containerItems()) agg[i.name]=(agg[i.name]||0)+i.count;
+  const contents=Object.entries(agg).map(([name,count])=>({name,count}));
+  const checkedAt=new Date(Date.now()+9*3600*1000).toISOString().replace('Z','+09:00');
+  autopilot.memory={...(autopilot.memory||{}),chest:{x:pos.x,y:pos.y,z:pos.z},storage:{x:pos.x,y:pos.y,z:pos.z},chestContents:contents,chestCheckedAt:checkedAt};
+  saveAutopilotState();
+  return contents;
+}
+async function withdrawFromChest(wants,token){
+  const opened=await openKnownChest(token); if(!opened) return {};
+  const {pos,chest}=opened; const taken={};
+  try{
+    for(const [name,want] of Object.entries(wants||{})){
+      let remain=want===Infinity?9999:Math.max(0,want-itemCount(name));
+      if(remain<=0) continue;
+      for(const item of chest.containerItems().filter(i=>i.name===name)){
+        if(remain<=0) break;
+        const take=Math.min(item.count,remain);
+        await chest.withdraw(item.type,null,take);
+        taken[name]=(taken[name]||0)+take; remain-=take; throwIfCancelled(token);
+      }
+    }
+    recordChestContents(chest,pos);
+  } finally { try{chest.close();}catch(_){} }
+  if(Object.keys(taken).length) apEvent('chest-withdraw',JSON.stringify(taken));
+  return taken;
+}
+function hasDepositableSurplus(){
+  const inv=invMap(); const sum=names=>names.reduce((a,n)=>a+(inv[n]||0),0);
+  if(sum(FOOD_ITEM_NAMES)>4) return true;
+  if(sum(['oak_log','birch_log','spruce_log','dark_oak_log','jungle_log','acacia_log','cherry_log','mangrove_log'])>2) return true;
+  if(sum(['oak_planks','birch_planks','spruce_planks','dark_oak_planks','jungle_planks','acacia_planks','cherry_planks','mangrove_planks'])>8) return true;
+  if((inv.stick||0)>4||(inv.cobblestone||0)>16||(inv.dirt||0)>16) return true;
+  return ['white_wool','gray_wool','black_wool','pink_wool','iron_ingot','iron_helmet','iron_chestplate','iron_leggings','iron_boots','shield','bucket','flint_and_steel','obsidian','diamond','emerald','gold_ingot','ominous_bottle','white_banner','bone','lead'].some(n=>(inv[n]||0)>0);
+}
+async function depositSurplusToChest(token,explicitItems=null){
+  if(isInsideHouse()&&!chestInsideHouse()) await exitHouseIfInside(token).catch(e=>{throwIfCancelled(token);});
+  const opened=await openKnownChest(token); if(!opened) return {};
+  const {pos,chest}=opened; const deposited={};
+  const keep={};
+  const addKeep=(names,n)=>{ let left=n; for(const name of names){ const have=itemCount(name); const k=Math.min(have,left); keep[name]=k; left-=k; if(left<=0) break; } };
+  if(!explicitItems){
+    addKeep(FOOD_ITEM_NAMES,4);
+    addKeep(['oak_log','birch_log','spruce_log','dark_oak_log','jungle_log','acacia_log','cherry_log','mangrove_log'],2);
+    addKeep(['oak_planks','birch_planks','spruce_planks','dark_oak_planks','jungle_planks','acacia_planks','cherry_planks','mangrove_planks'],8);
+    keep.stick=Math.min(itemCount('stick'),4);
+    keep.cobblestone=Math.min(itemCount('cobblestone'),16);
+    keep.dirt=Math.min(itemCount('dirt'),16);
+    for(const name of ['wooden_pickaxe','stone_pickaxe','iron_pickaxe','stone_sword','iron_sword','stone_axe','iron_axe','furnace','crafting_table','white_bed']) keep[name]=Math.min(itemCount(name),1);
+  }
+  const alwaysDeposit=new Set(['white_wool','gray_wool','black_wool','pink_wool','iron_ingot','iron_helmet','iron_chestplate','iron_leggings','iron_boots','shield','bucket','flint_and_steel','obsidian','diamond','emerald','gold_ingot','ominous_bottle','white_banner','bone','lead']);
+  try{
+    const names=explicitItems||[...new Set(bot.inventory.items().map(i=>i.name).filter(n=>alwaysDeposit.has(n)||FOOD_ITEM_NAMES.includes(n)||n.endsWith('_log')||n.endsWith('_planks')||['stick','cobblestone','dirt'].includes(n)))];
+    for(const name of names){
+      let excess=itemCount(name)-(explicitItems?0:(keep[name]||0));
+      if(excess<=0) continue;
+      for(const item of bot.inventory.items().filter(i=>i.name===name)){
+        if(excess<=0) break;
+        const move=Math.min(item.count,excess);
+        await chest.deposit(item.type,null,move);
+        deposited[name]=(deposited[name]||0)+move; excess-=move; throwIfCancelled(token);
+      }
+    }
+    recordChestContents(chest,pos);
+  } finally { try{chest.close();}catch(_){} }
+  if(Object.keys(deposited).length) apEvent('chest-deposit-surplus',JSON.stringify(deposited));
+  return deposited;
+}
+async function retrieveWorkMaterials(token){
+  const c=autopilot.memory.chest;
+  if(c&&autopilot.home&&!chestInsideHouse()){
+    const chestDist=Math.hypot(c.x-autopilot.home.x,c.z-autopilot.home.z);
+    const hostile=nearestThreat(); const hostileDist=hostile?hostile.position.distanceTo(bot.entity.position):999;
+    if(chestDist>8||c.y<autopilot.home.y-2||hostileDist<=16){
+      console.log('skip dangerous chest retrieve',c,'chestHomeDist',chestDist.toFixed(1),'hostileDist',hostileDist.toFixed(1));
+      return {};
+    }
+  }
+  const wants={wooden_pickaxe:1,stone_pickaxe:1,iron_pickaxe:1,stick:4,dirt:8,cobblestone:16,furnace:1,stone_sword:1,stone_axe:1,crafting_table:1,oak_door:1,birch_door:1,spruce_door:1};
+  for(const log of ['oak_log','birch_log','spruce_log','dark_oak_log','jungle_log','acacia_log','cherry_log','mangrove_log']) wants[log]=6;
+  for(const planks of ['oak_planks','birch_planks','spruce_planks','dark_oak_planks','jungle_planks','acacia_planks','cherry_planks','mangrove_planks']) wants[planks]=20;
+  try{ return await withdrawFromChest(wants,token); }
+  catch(e){
+    throwIfCancelled(token); console.log('chest material retrieve fail, exiting house and retrying',String(e.message||e));
+    await exitHouseIfInside(token).catch(err=>{throwIfCancelled(token);});
+    return withdrawFromChest(wants,token).catch(err=>{throwIfCancelled(token); console.log('chest material retrieve retry fail',String(err.message||err)); return {};});
+  }
+}
+
+function housePlan(home=autopilot.home){
+  const h=home||{x:-69,y:70,z:-78};
+  return {minX:h.x-3,maxX:h.x+1,minZ:h.z,maxZ:h.z+4,floorY:h.y-1,wallMinY:h.y,wallMaxY:h.y+2,roofY:h.y+3,door:{x:h.x,y:h.y,z:h.z+4}};
+}
+function houseRequiredCells(plan=housePlan()){
+  const cells=[]; const seen=new Set();
+  const add=(x,y,z,kind)=>{ const k=`${x},${y},${z}`; if(seen.has(k)) return; seen.add(k); cells.push({x,y,z,kind}); };
+  for(let x=plan.minX;x<=plan.maxX;x++) for(let z=plan.minZ;z<=plan.maxZ;z++) add(x,plan.floorY,z,'floor');
+  for(let y=plan.wallMinY;y<=plan.wallMaxY;y++){
+    for(let x=plan.minX;x<=plan.maxX;x++){ add(x,y,plan.minZ,'wall'); add(x,y,plan.maxZ,'wall'); }
+    for(let z=plan.minZ;z<=plan.maxZ;z++){ add(plan.minX,y,z,'wall'); add(plan.maxX,y,z,'wall'); }
+  }
+  for(let x=plan.minX;x<=plan.maxX;x++) for(let z=plan.minZ;z<=plan.maxZ;z++) add(x,plan.roofY,z,'roof');
+  return cells;
+}
+function isHouseSolid(name){
+  return !!name&&!['air','cave_air','water','lava','short_grass','grass','fern','large_fern','snow','pink_petals'].includes(name)&&!name.endsWith('_leaves')&&!name.endsWith('_door')&&!name.endsWith('_bed');
+}
+function houseStatus(){
+  const plan=housePlan(); const cells=houseRequiredCells(plan); const missing=[];
+  for(const c of cells){
+    if(c.x===plan.door.x&&c.z===plan.door.z&&(c.y===plan.door.y||c.y===plan.door.y+1)) continue;
+    const name=blockName(new Vec3(c.x,c.y,c.z));
+    if(!isHouseSolid(name)) missing.push({...c,current:name});
+  }
+  const doorName=blockName(new Vec3(plan.door.x,plan.door.y,plan.door.z));
+  const doorOk=doorName.endsWith('_door');
+  if(!doorOk) missing.push({x:plan.door.x,y:plan.door.y,z:plan.door.z,kind:'door',current:doorName});
+  const total=cells.length-1; // two wall cells are replaced by one door
+  const status={plan,total,missing,complete:missing.length===0,door:doorName,checkedAt:new Date().toISOString()};
+  autopilot.memory.house={...plan,complete:status.complete,missing:missing.length,total,checkedAt:status.checkedAt};
+  return status;
+}
+function houseMaterialNames(){
+  return bot.inventory.items().map(i=>i.name).filter(n=>n.endsWith('_planks')||['dirt','cobblestone','stone','grass_block'].includes(n));
+}
+function houseMaterialCount(){
+  return [...new Set(houseMaterialNames())].reduce((a,n)=>a+itemCount(n),0);
+}
+
+function isInsideHouse(){
+  if(!autopilot.home||!bot.entity?.position) return false;
+  const plan=housePlan(); const p=bot.entity.position;
+  return p.x>=plan.minX+1&&p.x<plan.maxX&&p.z>=plan.minZ+1&&p.z<plan.maxZ&&p.y>=plan.wallMinY-0.5&&p.y<=plan.wallMaxY+0.5;
+}
+async function closeHouseDoor(){
+  const plan=housePlan(); const db=bot.blockAt(new Vec3(plan.door.x,plan.door.y,plan.door.z));
+  if(!db||!db.name.endsWith('_door')) return false;
+  let open=false; try{ open=db.getProperties()?.open===true; }catch(_){}
+  if(!open) return true;
+  if(bot.entity.position.distanceTo(db.position.offset(0.5,0.5,0.5))>4) return false;
+  try{ await bot.lookAt(db.position.offset(0.5,0.5,0.5),true); await bot.activateBlock(db); await new Promise(r=>setTimeout(r,300)); console.log('house door closed'); return true; }
+  catch(e){ console.log('house door close fail',String(e.message||e)); return false; }
+}
+async function exitHouseIfInside(token){
+  if(!isInsideHouse()) return false;
+  const plan0=housePlan();
+  const tod0=bot.time?bot.time.timeOfDay:0; const dayNeutralSpider=tod0>=0&&tod0<12000; const doorThreat=Object.values(bot.entities).filter(e=>e&&e.position&&HOSTILES.has(e.name)&&!(dayNeutralSpider&&['spider','cave_spider'].includes(e.name))).some(h=>Math.hypot(h.position.x-(plan0.door.x+0.35),h.position.z-(plan0.maxZ+2.5))<4&&Math.abs(h.position.y-plan0.door.y)<=2.5);
+  if(doorThreat){ console.log('house exit deferred: hostile near door'); return false; }
+  const plan=housePlan(); const door=plan.door;
+  for(const y of [door.y,door.y+1]){
+    throwIfCancelled(token);
+    const pos=new Vec3(door.x,y,door.z); const b=bot.blockAt(pos);
+    if(b&&isHouseSolid(b.name)&&!['chest','trapped_chest','barrel','crafting_table','furnace'].includes(b.name)&&!b.name.endsWith('_bed')){
+      try{ await equipToolFor(b); await bot.lookAt(pos.offset(0.5,0.5,0.5),true); await withTimeout(bot.dig(b),10000,'dig doorway'); console.log('house doorway cleared',b.name,pos); }catch(e){ throwIfCancelled(token); console.log('house doorway clear fail',pos,String(e.message||e)); }
+    }
+  }
+  const doorBlock=bot.blockAt(new Vec3(door.x,door.y,door.z));
+  if(doorBlock&&doorBlock.name.endsWith('_door')){
+    let open=false; try{ open=doorBlock.getProperties()?.open===true; }catch(_){}
+    if(!open){ try{ await bot.lookAt(doorBlock.position.offset(0.5,0.5,0.5),true); await bot.activateBlock(doorBlock); await new Promise(r=>setTimeout(r,400)); console.log('house door opened'); }catch(e){ throwIfCancelled(token); console.log('house door open fail',String(e.message||e)); } }
+  }
+  // BFS over interior cells: furniture (bed/table/chest) makes a single
+  // diagonal target wedge the bot, so walk cell centres around it.
+  const passable=(x,z)=>{
+    const feet=blockName(new Vec3(x,door.y,z)), head=blockName(new Vec3(x,door.y+1,z));
+    const ok=n=>["air","cave_air"].includes(n)||n.endsWith("_bed")||n.endsWith("_door");
+    return ok(feet)&&ok(head);
+  };
+  const startCell={x:Math.floor(bot.entity.position.x),z:Math.floor(bot.entity.position.z)};
+  const goalCell={x:door.x,z:plan.maxZ+2};
+  const queue=[startCell], prev=new Map([[startCell.x+","+startCell.z,null]]);
+  while(queue.length){
+    const c=queue.shift(); if(c.x===goalCell.x&&c.z===goalCell.z) break;
+    for(const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const n={x:c.x+dx,z:c.z+dz}, k=n.x+","+n.z;
+      if(prev.has(k)||n.x<plan.minX+1||n.x>=plan.maxX||n.z<plan.minZ+1||n.z>plan.maxZ+2) continue;
+      if(!passable(n.x,n.z)&&!(n.x===goalCell.x&&n.z===goalCell.z)) continue;
+      prev.set(k,c); queue.push(n);
+    }
+  }
+  let stages=[];
+  if(prev.has(goalCell.x+","+goalCell.z)){
+    let c=goalCell; while(c){ stages.unshift({x:(c.x===door.x?door.x+0.35:c.x+0.5),y:door.y,z:c.z+0.5}); c=prev.get(c.x+","+c.z); }
+  } else stages=[{x:door.x+0.35,y:door.y,z:plan.maxZ-1.5},{x:door.x+0.35,y:door.y,z:plan.maxZ+2.5}];
+  console.log("house exit path",stages.map(d=>Math.floor(d.x)+","+Math.floor(d.z)).join(" -> "));
+  for(const dest of stages){
+    for(let i=0;i<28;i++){
+      throwIfCancelled(token);
+      const p=bot.entity.position;
+      if(Math.hypot(p.x-dest.x,p.z-dest.z)<=0.45) break;
+      directMoveToward(dest,false);
+      bot.setControlState("jump",p.y<door.y+0.4&&blockName(new Vec3(Math.floor(dest.x),door.y,Math.floor(dest.z))).endsWith("_bed"));
+      await new Promise(r=>setTimeout(r,200));
+    }
+    clearControls(); await new Promise(r=>setTimeout(r,200));
+  }
+  const still=isInsideHouse();
+  console.log('house exit',still?'still-inside':'outside',bot.entity.position);
+  if(!still) await closeHouseDoor().catch(()=>{});
+  return !still;
+}
+async function enterHouseIfComplete(token){
+  if(isInsideHouse()) return true;
+  const hs0=houseStatus(); if(!hs0.complete&&!(hs0.missing.length===1&&hs0.missing[0].kind==='door')) return false;
+  const plan=housePlan(); const door=plan.door;
+  try{ await gotoPos(door.x+0.35,door.y,plan.maxZ+2.5,0.8,30000,token); }catch(e){ throwIfCancelled(token); console.log('house enter approach fail',String(e.message||e)); }
+  const doorBlock=bot.blockAt(new Vec3(door.x,door.y,door.z));
+  if(doorBlock&&doorBlock.name.endsWith('_door')){
+    let open=false; try{ open=doorBlock.getProperties()?.open===true; }catch(_){}
+    if(!open){ try{ await bot.lookAt(doorBlock.position.offset(0.5,0.5,0.5),true); await bot.activateBlock(doorBlock); await new Promise(r=>setTimeout(r,400)); }catch(e){ throwIfCancelled(token); } }
+  }
+  try{ await gotoPos(door.x+0.35,door.y,plan.maxZ-1.5,0.7,15000,token); }catch(e){ throwIfCancelled(token); console.log('house enter goto fail',String(e.message||e)); }
+  if(!isInsideHouse()){
+    for(const dest of [{x:door.x+0.35,y:door.y,z:plan.maxZ+1.5},{x:door.x+0.35,y:door.y,z:plan.maxZ-1.5}]){
+      for(let i=0;i<24&&Math.hypot(bot.entity.position.x-dest.x,bot.entity.position.z-dest.z)>0.6;i++){ throwIfCancelled(token); directMoveToward(dest,true); bot.setControlState('jump',i%6===0); await new Promise(r=>setTimeout(r,250)); }
+      clearControls(); await new Promise(r=>setTimeout(r,300));
+    }
+  }
+  console.log('house enter',isInsideHouse()?'inside':'still-outside',bot.entity.position);
+  if(isInsideHouse()) await closeHouseDoor().catch(()=>{});
+  return isInsideHouse();
+}
+function stairsStatus(){
+  const plan=housePlan();
+  const cells=[]; for(const dx of [-1,0,1]){ cells.push({x:plan.door.x+dx,y:plan.door.y-2,z:plan.maxZ+2},{x:plan.door.x+dx,y:plan.door.y-3,z:plan.maxZ+3},{x:plan.door.x+dx,y:plan.door.y-4,z:plan.maxZ+4}); }
+  const missing=cells.filter(c=>!isHouseSolid(blockName(new Vec3(c.x,c.y,c.z))));
+  return {plan,cells,missing,complete:missing.length===0};
+}
+async function buildStairsSkill(sk,token){
+  const ti=timeInfo();
+  if(ti.night||ti.shouldHeadHome) throw new Error('deferred safety night during build_stairs');
+  await withdrawFromChest({dirt:16,cobblestone:16,oak_planks:16,birch_planks:16},token).catch(e=>{throwIfCancelled(token); return {};});
+  let status=stairsStatus();
+  const mats=['dirt','cobblestone','oak_planks','birch_planks','spruce_planks','stone'];
+  if(!mats.some(m=>itemCount(m)>0)){
+    const logName=Object.keys(invMap()).find(k=>k.endsWith('_log')&&itemCount(k)>0);
+    if(logName) await craftItem(logName.replace('_log','_planks'),Math.min(itemCount(logName),Math.ceil(status.missing.length/4)),undefined,token).catch(e=>{throwIfCancelled(token); console.log('stairs plank craft fail',String(e.message||e));});
+  }
+  let placed=0; const failures=[];
+  const ordered=[...status.missing].sort((a,b)=>(a.y-b.y)||(Math.abs(a.x-status.plan.door.x)-Math.abs(b.x-status.plan.door.x))); for(const cell of ordered){
+    throwIfCancelled(token);
+    const mat=mats.find(m=>itemCount(m)>0);
+    if(!mat){ failures.push('missing materials dirt/planks for stairs'); break; }
+    const stand={x:cell.x+0.5,y:cell.y+1,z:cell.z+1.5};
+    try{
+      if(bot.entity.position.distanceTo(new Vec3(stand.x,stand.y,stand.z))>2.5){
+        if(isInsideHouse()) await exitHouseIfInside(token);
+        await gotoPos(stand.x,stand.y,stand.z,0.8,20000,token).catch(e=>{throwIfCancelled(token);});
+      }
+      clearControls(); try{bot.pathfinder.stop();}catch(_){}
+      const r=await placeItemAt(mat,cell.x,cell.y,cell.z,'stairs');
+      if(r.ok&&isHouseSolid(blockName(new Vec3(cell.x,cell.y,cell.z)))) placed++;
+    }catch(e){ throwIfCancelled(token); failures.push(cell.x+','+cell.y+','+cell.z+': '+String(e.message||e)); }
+  }
+  status=stairsStatus();
+  autopilot.memory.stairs={cells:status.cells,complete:status.complete,checkedAt:new Date().toISOString()};
+  saveAutopilotState();
+  sk.progress=status.complete?1:Math.max(0,1-status.missing.length/status.cells.length);
+  sk.status=status.complete?'succeeded':'failed';
+  sk.reason=status.complete?('door south stairs verified '+status.cells.map(c=>c.x+','+c.y+','+c.z).join(' ')):('stairs missing '+status.missing.length+'/'+status.cells.length+' placed='+placed+' failures='+failures.join(';'));
+  sk.detail=JSON.stringify(status).slice(0,400);
+}
+async function buildHouseSkill(sk,token){
+  const ti=timeInfo();
+  if(ti.night||ti.shouldHeadHome||bot.health<=6||bot.food<=2) throw new Error(`deferred safety night=${ti.night} hp=${bot.health} food=${bot.food} secToNight=${ti.secToNight}`);
+  if(autopilot.home&&Math.hypot(bot.entity.position.x-autopilot.home.x,bot.entity.position.z-autopilot.home.z)>12){
+    await gotoPos(autopilot.home.x,autopilot.home.y,autopilot.home.z,2,30000,token).catch(e=>{throwIfCancelled(token);});
+  }
+  await retrieveWorkMaterials(token);
+  let status=houseStatus();
+  const blockMissing=status.missing.filter(m=>m.kind!=='door').length;
+  const doorMissing=status.missing.some(m=>m.kind==='door');
+  let materials=houseMaterialCount();
+  const logs=Object.entries(invMap()).filter(([k])=>k.endsWith('_log')).reduce((a,[,v])=>a+v,0);
+  const needBlocks=Math.max(0,blockMissing-materials)+(doorMissing&&!Object.keys(invMap()).some(k=>k.endsWith('_door'))?6:0);
+  if(needBlocks>logs*4){
+    const wantLogs=Math.min(12,Math.ceil((needBlocks-logs*4)/4)+2);
+    sk.detail=`gathering wood for house: missing ${status.missing.length}, need logs ${wantLogs}`;
+    await handle({token:cfg.token,cmd:'collect',names:['oak_log','birch_log','spruce_log','dark_oak_log','jungle_log','acacia_log','cherry_log','mangrove_log'],count:wantLogs,maxDistance:24,homeMaxDistance:32,timeoutMs:90000,cancelToken:token});
+    throwIfCancelled(token);
+  }
+  if(autopilot.home&&Math.hypot(bot.entity.position.x-autopilot.home.x,bot.entity.position.z-autopilot.home.z)>12){ try{ await gotoPos(autopilot.home.x,autopilot.home.y,autopilot.home.z,2,45000,token); }catch(e){ throwIfCancelled(token); } }
+  for(const log of ['oak_log','birch_log','spruce_log','dark_oak_log','jungle_log','acacia_log','cherry_log','mangrove_log']){
+    const planks=log.replace('_log','_planks');
+    while(itemCount(log)>0&&houseMaterialCount()<blockMissing+6){ throwIfCancelled(token); await craftItem(planks,1,undefined,token); }
+  }
+  status=houseStatus();
+  if(status.missing.some(m=>m.kind==='door')&&!Object.keys(invMap()).some(k=>k.endsWith('_door'))&&houseMaterialCount()>=status.missing.filter(m=>m.kind!=='door').length+6){
+    const plankName=Object.keys(invMap()).find(k=>k.endsWith('_planks')&&itemCount(k)>=6);
+    if(plankName) await craftItem(plankName.replace('_planks','_door'),1,undefined,token).catch(e=>{throwIfCancelled(token); console.log('house door craft fail',String(e.message||e));});
+  }
+  const order={floor:0,wall:1,roof:2,door:3};
+  let placed=0; const failures=[];
+  for(let pass=0;pass<3;pass++){
+    status=houseStatus();
+    if(status.complete) break;
+    const todo=[...status.missing].sort((a,b)=>(order[a.kind]-order[b.kind])||(a.y-b.y));
+    let progressThisPass=0;
+    for(const cell of todo){
+      throwIfCancelled(token);
+      const now=timeInfo();
+      if(now.night||now.shouldHeadHome) throw new Error('night return deadline during build_house');
+      const current=blockName(new Vec3(cell.x,cell.y,cell.z));
+      if(cell.kind!=='door'&&isHouseSolid(current)) continue;
+      if(cell.kind==='door'&&current.endsWith('_door')) continue;
+      if(!['air','cave_air','water','short_grass','grass','fern','large_fern','snow','pink_petals'].includes(current)){
+        failures.push(`${cell.kind} ${cell.x},${cell.y},${cell.z} occupied by ${current}`); continue;
+      }
+      let material=null;
+      if(cell.kind==='door') material=Object.keys(invMap()).find(k=>k.endsWith('_door')&&itemCount(k)>0);
+      else material=[...new Set(houseMaterialNames())].sort((a,b)=>itemCount(b)-itemCount(a))[0];
+      if(!material){ failures.push(`missing materials for house ${cell.kind}`); break; }
+      const target=new Vec3(cell.x,cell.y,cell.z);
+      if(bot.entity.position.distanceTo(target.offset(0.5,0.5,0.5))>3.8){
+        const standY=cell.kind==='roof'?status.plan.roofY:Math.min(cell.y,status.plan.wallMinY);
+        const sx=Math.max(status.plan.minX+1,Math.min(status.plan.maxX-1,cell.x));
+        const sz=Math.max(status.plan.minZ+1,Math.min(status.plan.maxZ-1,cell.z));
+        try{ await gotoPos(sx+0.5,standY,sz+0.5,1,15000,token); }
+        catch(e){ throwIfCancelled(token); try{ await moveAdjacentToBlock(target,token); }catch(_){ throwIfCancelled(token); } }
+      }
+      try{
+        clearControls(); try{bot.pathfinder.stop();}catch(_){}
+        await placeItemAt(material,cell.x,cell.y,cell.z,'house');
+        await new Promise(r=>setTimeout(r,300));
+        const after=blockName(target);
+        if(cell.kind==='door'?after.endsWith('_door'):isHouseSolid(after)){ placed++; progressThisPass++; }
+        else failures.push(`${cell.kind} ${cell.x},${cell.y},${cell.z} placed but now ${after}`);
+      }catch(e){ throwIfCancelled(token); failures.push(`${cell.kind} ${cell.x},${cell.y},${cell.z}: ${String(e.message||e)}`); }
+      const st=houseStatus(); sk.progress=Math.max(0,Math.min(1,1-st.missing.length/Math.max(1,st.total))); sk.detail=`house missing ${st.missing.length}/${st.total}, placed ${placed}`;
+    }
+    if(!progressThisPass) break;
+  }
+  await exitHouseIfInside(token).catch(e=>{throwIfCancelled(token);});
+  status=houseStatus(); saveAutopilotState();
+  sk.progress=status.complete?1:Math.max(0,Math.min(1,1-status.missing.length/Math.max(1,status.total)));
+  sk.status=status.complete?'succeeded':'failed';
+  sk.reason=status.complete?`closed house verified missing 0/${status.total}`:`placement failed house missing ${status.missing.length}/${status.total} placed=${placed} failures=${failures.slice(-5).join(';')}`;
+  sk.detail=JSON.stringify({house:status.plan,missing:status.missing.slice(0,20),placed}).slice(0,500);
+}
 async function executeSkillAsync(sk){
   const p=sk.params||{}; const token=sk.cancelToken;
   autopilot.manualBusy++; sk.manualBusyReleased=false;
   try{
     throwIfCancelled(token);
+    if(['gather_wood','gather_stone','mine_iron','make_bed'].includes(sk.name)) await exitHouseIfInside(token);
     if(sk.name==='gather_wood'){
-      const want=p.count||8; const r=await handle({token:cfg.token,cmd:'collect',names:['oak_log','birch_log','spruce_log','dark_oak_log','jungle_log','acacia_log','cherry_log','mangrove_log'],count:want,maxDistance:p.maxDistance||32,timeoutMs:Math.min(90000,sk.timeoutMs||90000),cancelToken:token});
+      const want=p.count||8; const r=await handle({token:cfg.token,cmd:'collect',names:['oak_log','birch_log','spruce_log','dark_oak_log','jungle_log','acacia_log','cherry_log','mangrove_log'],count:want,maxDistance:Math.min(p.maxDistance||24,24),homeMaxDistance:Math.min(p.homeMaxDistance||24,24),timeoutMs:Math.min(90000,sk.timeoutMs||90000),cancelToken:token});
       throwIfCancelled(token); sk.progress=Math.min(1,(r.got||0)/Math.max(1,want)); sk.status=(r.got>=want)?'succeeded':'failed'; sk.reason=(r.got>=want)?`got ${r.got}/${want}`:`unreachable or insufficient wood got ${r.got||0}/${want} ${(r.errors||[]).join(';')}`;
     } else if(sk.name==='gather_stone'){
-      const want=p.count||24; const r=await handle({token:cfg.token,cmd:'collect',names:['stone','cobblestone'],count:want,maxDistance:p.maxDistance||24,timeoutMs:Math.min(90000,sk.timeoutMs||90000),cancelToken:token});
+      await retrieveWorkMaterials(token);
+      if(!itemCount('wooden_pickaxe')&&!itemCount('stone_pickaxe')&&!itemCount('iron_pickaxe')){ sk.status='failed'; sk.reason='missing materials planks=0 wooden_pickaxe required before stone'; sk.progress=0; }
+      else { const want=p.count||24; const r=await handle({token:cfg.token,cmd:'collect',names:['stone','cobblestone'],count:want,maxDistance:p.maxDistance||48,timeoutMs:Math.min(120000,sk.timeoutMs||120000),cancelToken:token});
       throwIfCancelled(token); sk.progress=Math.min(1,(r.got||0)/Math.max(1,want)); sk.status=(r.got>=want)?'succeeded':'failed'; sk.reason=(r.got>=want)?`got ${r.got}/${want}`:`unreachable or insufficient stone got ${r.got||0}/${want} ${(r.errors||[]).join(';')}`;
+      }
     } else if(sk.name==='mine_iron'){
       const want=p.count||12; const r=await handle({token:cfg.token,cmd:'collect',names:['iron_ore','deepslate_iron_ore'],count:want,maxDistance:p.maxDistance||24,timeoutMs:Math.min(90000,sk.timeoutMs||90000),cancelToken:token});
       throwIfCancelled(token); sk.progress=r.got?Math.min(1,r.got/want):0; sk.status=r.got?'succeeded':'failed'; sk.reason=r.got?`got ${r.got}`:'no iron ore reachable';
     } else if(sk.name==='craft_tools'){
       const cti=timeInfo(); const chd=autopilot.home&&bot.entity?Math.hypot(bot.entity.position.x-autopilot.home.x,bot.entity.position.z-autopilot.home.z):0;
-      if(cti.night||cti.shouldHeadHome||bot.health<=6||bot.food<=4||chd>24||cti.secToNight<=420){
+      if(cti.night||cti.shouldHeadHome||bot.health<=6||bot.food<2||chd>48||cti.secToNight<=90){
         sk.status='failed'; sk.reason=`deferred safety night=${cti.night} homeDist=${Math.round(chd)} hp=${bot.health} food=${bot.food} secToNight=${cti.secToNight}`;
       } else {
+        if(chd>12&&autopilot.home){ try{ await gotoPos(autopilot.home.x,autopilot.home.y,autopilot.home.z,2,30000,token); }catch(e){ throwIfCancelled(token); } }
+        await retrieveWorkMaterials(token);
+        const plankTotal=()=>Object.entries(invMap()).filter(([k])=>k.endsWith('_planks')).reduce((a,[,v])=>a+v,0);
+        const logTotal=()=>Object.entries(invMap()).filter(([k])=>k.endsWith('_log')).reduce((a,[,v])=>a+v,0);
+        if(plankTotal()+logTotal()*4<17){
+          throwIfCancelled(token);
+          await handle({token:cfg.token,cmd:'collect',names:['oak_log','birch_log','spruce_log','dark_oak_log','jungle_log','acacia_log','cherry_log','mangrove_log'],count:6,maxDistance:24,homeMaxDistance:32,timeoutMs:60000,cancelToken:token});
+        }
+        await enterHouseIfComplete(token).catch(e=>{throwIfCancelled(token); console.log('craft enter house fail',String(e.message||e));});
         for(const log of ['oak_log','birch_log','spruce_log','dark_oak_log','jungle_log','acacia_log','cherry_log','mangrove_log']){
           throwIfCancelled(token); const planks=log.replace('_log','_planks');
-          if(itemCount(planks)<8&&itemCount(log)) await craftItem(planks,Math.min(3,itemCount(log)),undefined,token);
+          while(plankTotal()<20&&itemCount(log)>0) await craftItem(planks,1,undefined,token);
         }
-        throwIfCancelled(token); if(itemCount('stick')<4) await craftItem('stick',2,undefined,token).catch(e=>{throwIfCancelled(token);});
-        throwIfCancelled(token); if(!itemCount('wooden_pickaxe')&&!itemCount('stone_pickaxe')) await craftItem('wooden_pickaxe',1,undefined,token).catch(e=>{throwIfCancelled(token);});
-        throwIfCancelled(token); if(itemCount('cobblestone')<11) await handle({token:cfg.token,cmd:'collect',names:['stone','cobblestone'],count:16,maxDistance:16,timeoutMs:45000,cancelToken:token});
-        for(const item of ['stone_pickaxe','stone_sword','stone_axe','furnace','chest']){
-          throwIfCancelled(token); try{ await craftItem(item,1,undefined,token); }catch(e){ throwIfCancelled(token); }
+        throwIfCancelled(token); while(itemCount('stick')<8&&plankTotal()>=2) await craftItem('stick',1,undefined,token);
+        throwIfCancelled(token); if(!itemCount('wooden_pickaxe')&&!itemCount('stone_pickaxe')) await craftItem('wooden_pickaxe',1,undefined,token).catch(e=>{throwIfCancelled(token); console.log('craft_tools item fail wooden_pickaxe',String(e.message||e));});
+        throwIfCancelled(token); try{ await ensureInteriorChest(token); }catch(e){ throwIfCancelled(token); console.log('interior chest fail',String(e.message||e)); }
+        throwIfCancelled(token); try{ if(!itemCount('chest')&&!chestBlockExists()) await craftItem('chest',1,undefined,token); }catch(e){ throwIfCancelled(token); console.log('craft_tools item fail chest',String(e.message||e)); }
+        throwIfCancelled(token); if(!chestBlockExists()) await ensureChestPlaced(token).catch(e=>{throwIfCancelled(token); console.log('chest replace fail',String(e.message||e));});
+        if(chestInsideHouse()) await depositSurplusToChest(token).catch(e=>{throwIfCancelled(token); console.log('craft surplus deposit fail',String(e.message||e));});
+        if(isInsideHouse()) await exitHouseIfInside(token).catch(e=>{throwIfCancelled(token);});
+        for(let round=0;round<3&&itemCount('cobblestone')<16;round++){
+          throwIfCancelled(token);
+          const beforeCobble=itemCount('cobblestone');
+          await handle({token:cfg.token,cmd:'collect',names:['stone','cobblestone'],count:16-beforeCobble,maxDistance:16,homeMaxDistance:24,timeoutMs:90000,cancelToken:token});
+          if(itemCount('cobblestone')<=beforeCobble) break;
+        }
+        await enterHouseIfComplete(token).catch(e=>{throwIfCancelled(token); console.log('stone craft enter house fail',String(e.message||e));});
+        throwIfCancelled(token); while(itemCount('stick')<8&&plankTotal()>=2) await craftItem('stick',1,undefined,token);
+        for(const item of ['stone_pickaxe','furnace','stone_axe','stone_sword']){
+          throwIfCancelled(token); try{ if(!itemCount(item)) await craftItem(item,1,undefined,token); }catch(e){ throwIfCancelled(token); console.log('craft_tools item fail',item,String(e.message||e)); }
         }
         throwIfCancelled(token);
-        sk.status=itemCount('stone_pickaxe')?'succeeded':'failed';
-        sk.reason=sk.status==='succeeded'?'stone tools ready':'missing materials cobble='+itemCount('cobblestone')+' planks='+Object.entries(invMap()).filter(([k])=>k.endsWith('_planks')).reduce((a,[,v])=>a+v,0);
+        const toolsReady=!!(itemCount('stone_pickaxe')&&itemCount('stone_sword')&&itemCount('stone_axe')&&(itemCount('furnace')||bot.findBlock({matching:b=>b.name==='furnace',maxDistance:16}))&&chestBlockExists());
+        if(chestInsideHouse()&&(toolsReady||itemCount('stone_pickaxe')||itemCount('stone_sword')||itemCount('stone_axe')||itemCount('furnace'))) await depositSurplusToChest(token,['stone_pickaxe','stone_sword','stone_axe','furnace','wooden_pickaxe','oak_log','birch_log','oak_planks','birch_planks','stick','cobblestone']).catch(e=>{throwIfCancelled(token); console.log('valuable deposit fail',String(e.message||e));});
+        sk.status=toolsReady?'succeeded':'failed';
+        sk.reason=sk.status==='succeeded'?'stone pickaxe/sword/axe and furnace ready':'missing materials cobble='+itemCount('cobblestone')+' planks='+Object.entries(invMap()).filter(([k])=>k.endsWith('_planks')).reduce((a,[,v])=>a+v,0)+' pickaxe='+itemCount('stone_pickaxe')+' sword='+itemCount('stone_sword')+' axe='+itemCount('stone_axe')+' furnace='+itemCount('furnace')+' chestPlaced='+chestBlockExists();
         sk.progress=sk.status==='succeeded'?1:0;
       }
     } else if(sk.name==='make_bed'){
       if(itemCount('white_wool')<3){ sk.status='failed'; sk.reason=`need 3 white_wool, have ${itemCount('white_wool')}`; }
       else { await craftItem('white_bed',1,undefined,token); throwIfCancelled(token); sk.status=itemCount('white_bed')?'succeeded':'failed'; sk.reason=sk.status==='succeeded'?'bed crafted':'missing materials craft failed'; sk.progress=sk.status==='succeeded'?1:0; }
-    } else if(sk.name==='deposit_chest'){
-      const c=autopilot.memory.chest;
-      if(!c){ sk.status='failed'; sk.reason='unreachable chest: no chest memory'; }
+    } else if(sk.name==='plant_saplings'){
+      if(itemCount('oak_sapling')<4) await withdrawFromChest({oak_sapling:4},token).catch(e=>{throwIfCancelled(token); return {};});
+      if(!itemCount('oak_sapling')){ sk.status='failed'; sk.reason='missing materials oak_sapling=0'; }
       else {
-        const r=await handle({token:cfg.token,cmd:'chest',x:c.x,y:c.y,z:c.z,deposit:p.items||['white_wool','iron_ingot','iron_helmet','iron_chestplate','iron_leggings','iron_boots','iron_sword','iron_pickaxe','shield','bucket','flint_and_steel']});
-        throwIfCancelled(token); sk.status='succeeded'; sk.progress=1; sk.reason='deposited'; sk.detail=JSON.stringify(r).slice(0,200);
+        await exitHouseIfInside(token).catch(e=>{throwIfCancelled(token);});
+        const plan=housePlan(); let planted=0; const spots=[];
+        for(let x=plan.minX-2;x<=plan.maxX+6;x++) for(let z=plan.maxZ+3;z<=plan.maxZ+10;z++){
+          if(Math.abs(x-plan.door.x)<=1&&z<=plan.maxZ+4) continue;
+          for(const gy of [plan.floorY,plan.floorY-1,plan.floorY+1]){
+            const ground=blockName(new Vec3(x,gy,z)); const above=blockName(new Vec3(x,gy+1,z));
+            if(!['grass_block','dirt'].includes(ground)||!['air','cave_air','short_grass','grass'].includes(above)) continue;
+            let clear=true; for(let dy=2;dy<=5;dy++) if(!['air','cave_air'].includes(blockName(new Vec3(x,gy+dy,z)))) clear=false;
+            if(clear) spots.push({x,y:gy+1,z,dist:Math.hypot(x-plan.door.x,z-plan.door.z)});
+            break;
+          }
+        }
+        spots.sort((a,b)=>a.dist-b.dist);
+        const chosen=[];
+        for(const spot of spots){ if(chosen.some(c=>Math.hypot(c.x-spot.x,c.z-spot.z)<4)) continue; chosen.push(spot); if(chosen.length>=(p.count||4)) break; }
+        for(const spot of chosen){
+          throwIfCancelled(token); if(!itemCount('oak_sapling')) break;
+          try{
+            if(bot.entity.position.distanceTo(new Vec3(spot.x+0.5,spot.y,spot.z+0.5))>3.5) await gotoPos(spot.x+0.5,spot.y,spot.z+0.5,2,15000,token);
+            const r=await placeItemAt('oak_sapling',spot.x,spot.y,spot.z);
+            if(r.ok&&blockName(new Vec3(spot.x,spot.y,spot.z))==='oak_sapling'){ planted++; autopilot.memory.saplings=[...(autopilot.memory.saplings||[]),{...spot,t:Date.now()}].slice(-16); }
+          }catch(e){ throwIfCancelled(token); console.log('plant sapling fail',spot,String(e.message||e)); }
+        }
+        saveAutopilotState();
+        sk.status=planted?'succeeded':'failed'; sk.progress=planted?1:0; sk.reason=planted?('planted '+planted+' oak saplings near home'):'no reachable planting spot';
       }
+    } else if(sk.name==='flatten_ground'){
+      const r=await flattenGround(p,token);
+      sk.status=r.ok?'succeeded':'failed'; sk.progress=r.ok?1:0;
+      sk.reason=r.ok?(`flattened filled=${r.filledCount} removed=${r.removedCount} range x${r.range.minX}..${r.range.maxX} z${r.range.minZ}..${r.range.maxZ}`):(r.reason||'flatten no change');
+      sk.detail=JSON.stringify({filled:r.filled,removed:r.removed,skipped:(r.skipped||[]).slice(0,10)});
+    } else if(sk.name==='deposit_chest'){
+      let c=autopilot.memory.chest;
+      if(!chestBlockExists()) c=await ensureChestPlaced(token);
+      if(!c){ sk.status='failed'; sk.reason='missing materials planks=0 chest replacement unavailable'; }
+      else {
+        let deposited;
+        try{ deposited=await depositSurplusToChest(token,p.surplus?null:(p.items||null)); }
+        catch(e){
+          throwIfCancelled(token);
+          console.log('deposit known chest failed, placing reachable chest',String(e.message||e));
+          const planks=Object.entries(invMap()).filter(([k])=>k.endsWith('_planks')).reduce((a,[,v])=>a+v,0);
+          if(!itemCount('chest')&&planks>=8) await craftItem('chest',1,undefined,token);
+          if(!itemCount('chest')) throw e;
+          const base=bot.entity.position.floored(); let placed=null;
+          const spots=[];
+          if(autopilot.home) spots.push({x:autopilot.home.x,y:autopilot.home.y-1,z:autopilot.home.z+6},{x:autopilot.home.x+1,y:autopilot.home.y-1,z:autopilot.home.z+6});
+          for(const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[2,0],[0,2]]) spots.push({x:base.x+dx,y:base.y,z:base.z+dz});
+          for(const spot of spots){
+            throwIfCancelled(token);
+            if(!['air','cave_air','short_grass','fern','snow'].includes(blockName(new Vec3(spot.x,spot.y,spot.z)))) continue;
+            try{
+              if(bot.entity.position.distanceTo(new Vec3(spot.x+0.5,spot.y,spot.z+0.5))>3.5) await gotoPos(spot.x+0.5,spot.y,spot.z+0.5,2,10000,token);
+              const r=await placeItemAt('chest',spot.x,spot.y,spot.z);
+              if(r.ok&&blockName(new Vec3(spot.x,spot.y,spot.z))==='chest'){ placed=spot; break; }
+            }catch(err){ throwIfCancelled(token); console.log('reachable chest place fail',spot,String(err.message||err)); }
+          }
+          if(!placed) throw e;
+          autopilot.memory.chest=placed; autopilot.memory.storage={...placed}; saveAutopilotState();
+          deposited=await depositSurplusToChest(token,p.surplus?null:(p.items||null));
+        }
+        throwIfCancelled(token); sk.status='succeeded'; sk.progress=1; sk.reason='deposited surplus'; sk.detail=JSON.stringify(deposited).slice(0,200);
+      }
+    } else if(sk.name==='chunk_dig'){
+      await chunkDigSkill(sk,token);
+    } else if(sk.name==='build_stairs'){
+      await buildStairsSkill(sk,token);
+    } else if(sk.name==='build_house'){
+      await buildHouseSkill(sk,token);
     } else if(sk.name==='build_gate'||sk.name==='enter_nether'){
       const missing=[]; if(itemCount('obsidian')<10) missing.push(`obsidian ${itemCount('obsidian')}/10`); if(!itemCount('flint_and_steel')) missing.push('flint_and_steel');
       sk.status='failed'; sk.reason=missing.length?('missing '+missing.join(', ')):'gate build not yet automated';
@@ -2881,6 +5491,7 @@ async function executeSkillAsync(sk){
 function cancelSkill(id,reason='cancelled by commander'){
   const sk=autopilot.skills.find(x=>x.id===id);
   if(!sk) return {ok:false,error:'no skill'};
+  if(sk.name==='chunk_dig'){ autopilot.memory.chunkDigAuto=false; saveAutopilotState(); }
   if(sk.status!=='running') return {ok:true,skill:sk};
   cancelExecutionSkill(sk,reason,{scheduleRetry:false});
   selectTask();
@@ -3110,23 +5721,60 @@ function autoCurriculumTick(){
     for(const sk of autopilot.skills.filter(x=>x.status==='running')) skillProgress(sk);
     const runningSkill=autopilot.skills.some(x=>x.status==='running');
     const runningTask=autopilot.tasks.some(t=>t.status==='running');
-    if(runningSkill||runningTask||autopilot.manualBusy>0) return;
-    if(autopilot.goal&&autopilot.goal.type!=='idle') return;
+    const criticalFoodItems=FOOD_ITEM_NAMES.reduce((a,n)=>a+itemCount(n),0);
+    const criticalDepositNeeded=bot.health<=4&&bot.food<=2&&criticalFoodItems===0;
+    if((runningSkill||runningTask||autopilot.manualBusy>0)&&!criticalDepositNeeded) return;
+    if(autopilot.goal&&autopilot.goal.type!=='idle'&&!criticalDepositNeeded) return;
+    if(bot.health<=4&&bot.food<=2&&criticalFoodItems===0){
+      const invNames=[...new Set(bot.inventory.items().map(i=>i.name))];
+      if(invNames.length&&chestBlockExists()&&Date.now()-(autoCurriculumState.lastCriticalDepositAt||0)>60000){ autoCurriculumState.lastCriticalDepositAt=Date.now();
+        autoCurriculumState.lastStartAt=Date.now();
+        console.log('auto-curriculum critical: deposit all before intentional respawn',invNames);
+        const r=runSkill('deposit_chest',{items:invNames,force:true});
+        if(!r.ok) console.log('critical deposit deferred',r.error||'');
+        return;
+      }
+      if(!invNames.length&&Date.now()-(autoCurriculumState.lastIntentionalRespawnAt||0)>300000){
+        autoCurriculumState.lastIntentionalRespawnAt=Date.now(); autoCurriculumState.lastStartAt=Date.now();
+        console.log('auto-curriculum critical: inventory secured, intentional respawn');
+        handle({token:cfg.token,cmd:'intentionalRespawn'}).then(r=>console.log('intentional respawn result',JSON.stringify(r))).catch(e=>console.log('intentional respawn fail',String(e.message||e)));
+        return;
+      }
+    }
     if(Date.now()-autoCurriculumState.lastStartAt<15000) return;
+    const invNow=invMap(); const planksNow=Object.entries(invNow).filter(([k])=>k.endsWith('_planks')).reduce((a,[,v])=>a+v,0); const logsNow=Object.entries(invNow).filter(([k])=>k.endsWith('_log')).reduce((a,[,v])=>a+v,0);
+    const craftRetry=ensureRetryState().cooldowns?.craft_tools;
+    if(craftRetry?.class==='material'&&/planks=0/.test(craftRetry.reason||'')&&planksNow+logsNow*4>=9){ delete ensureRetryState().cooldowns.craft_tools; saveAutopilotState(); console.log('auto-curriculum cleared craft_tools material cooldown: wood ready'); }
     const cur=curriculum();
-    const safetyOnly=!!cur.safetyOnly||autopilot.emergency?.active||returnInProgress();
+    const todNow=bot.time?bot.time.timeOfDay:0;
+    const earlyMorning=(todNow>=23000||todNow<1000);
+    const safetyOnly=!!cur.safetyOnly||autopilot.emergency?.active||returnInProgress()||earlyMorning;
     const recoveryOnly=!!cur.recoveryAllowed&&(bot.health<=10||bot.food<=8);
-    const allowed=safetyOnly?new Set(['go_home','sleep','eat']):
-      recoveryOnly?new Set(['hunt_food','eat','sleep','go_home','gather_wood','gather_stone','craft_tools']):
-      new Set(['go_home','hunt_sheep','hunt_food','gather_wood','gather_stone','craft_tools','make_bed','deposit_chest','mine_iron','build_gate','sleep','eat']);
+    const allowed=safetyOnly?new Set(['go_home','sleep','eat','deposit_chest']):
+      recoveryOnly?new Set(['hunt_food','eat','sleep','go_home','gather_wood','gather_stone','craft_tools','build_house','build_stairs']):
+      new Set(['go_home','hunt_sheep','hunt_food','gather_wood','gather_stone','craft_tools','make_bed','build_house','build_stairs','deposit_chest','plant_saplings','flatten_ground','mine_iron','build_gate','sleep','eat']);
     let chosen=null;
-    for(const proposal of (cur.next||[])){
+    const ready=(cur.next||[]).filter(proposal=>{
+      if(!allowed.has(proposal.skill)) return false;
+      const retry=retryInfo(proposal.skill);
+      if(!retry?.active) return true;
+      return proposal.skill==='hunt_food'&&proposal.params?.criticalRecovery&&['critical','timeout','unreachable'].includes(retry.class)&&bot.food<=4&&bot.health>6&&!timeInfo().night;
+    });
+    const hasAnyPickaxe=itemCount('wooden_pickaxe')||itemCount('stone_pickaxe')||itemCount('iron_pickaxe');
+    chosen=ready.find(proposal=>proposal.skill==='hunt_food'&&proposal.params?.criticalRecovery)||(bot.food>6&&houseStatus().missing.length<=6?ready.find(proposal=>proposal.skill==='build_house'):null)||(bot.food>6&&houseStatus().missing.length>0&&houseStatus().missing.length<=6?ready.find(proposal=>proposal.skill==='gather_wood'):null)||(bot.food>2?ready.find(proposal=>proposal.skill==='build_stairs'):null)||(!hasAnyPickaxe?ready.find(proposal=>proposal.skill==='gather_wood'):null)||(!hasAnyPickaxe?ready.find(proposal=>proposal.skill==='craft_tools'):null)||(bot.health>14&&bot.food>10?ready.find(proposal=>proposal.skill==='flatten_ground'):null)||(bot.food>12&&!itemCount('stone_pickaxe')?ready.find(proposal=>proposal.skill==='craft_tools'):null)||(bot.food>6&&!hasAnyPickaxe&&planksNow+logsNow*4>=9?ready.find(proposal=>proposal.skill==='craft_tools'):null)||(bot.food<=12?ready.find(proposal=>proposal.skill==='hunt_food'):null)||ready.find(proposal=>proposal.skill==='build_house')||(!hasAnyPickaxe?ready.find(proposal=>proposal.skill==='craft_tools'):null)||ready.find(proposal=>proposal.skill==='craft_tools')||ready.find(proposal=>proposal.skill==='gather_wood')||ready[0]||null;
+    if(chosen?.skill==='hunt_food'&&chosen.params?.criticalRecovery&&['critical','timeout','unreachable'].includes(retryInfo('hunt_food')?.class)) chosen={...chosen,params:{...chosen.params,force:true}};
+    for(const proposal of chosen?[]:(cur.next||[])){
       if(!allowed.has(proposal.skill)) continue;
       const retry=retryInfo(proposal.skill);
       if(retry?.active){
         const fallback=retry.fallbackAction;
+        if(fallback==='go_home'&&!safetyOnly&&autopilot.home&&Math.hypot(bot.entity.position.x-autopilot.home.x,bot.entity.position.z-autopilot.home.z)<=11&&timeInfo().secToNight>120) continue;
+        if(fallback==='sleep'&&!timeInfo().night) continue;
         if(fallback&&allowed.has(fallback)&&!retryInfo(fallback)?.active){
-          chosen={skill:fallback,reason:`fallback for ${proposal.skill} retry class=${retry.class}`,params:fallback==='hunt_food'?{count:1,searchRadius:24,nearHomeOnly:true,recovery:recoveryOnly}:fallback.startsWith('gather_')?{count:4,maxDistance:24,nearHomeOnly:true}:{}};
+          let fb=fallback;
+          const woodEquivNow=planksNow+logsNow*4;
+          if(fb==='gather_wood'&&woodEquivNow>=17&&allowed.has('craft_tools')&&!retryInfo('craft_tools')?.active) fb='craft_tools';
+          chosen={skill:fb,reason:`fallback for ${proposal.skill} retry class=${retry.class}`,params:fb==='hunt_food'?{count:1,searchRadius:24,nearHomeOnly:true,recovery:recoveryOnly}:fb.startsWith('gather_')?{count:4,maxDistance:24,nearHomeOnly:true}:fb==='craft_tools'?{nearHomeOnly:true,recovery:true,force:true}:{}};
           break;
         }
         continue;
@@ -3134,13 +5782,38 @@ function autoCurriculumTick(){
       chosen=proposal; break;
     }
     if(!chosen){
-      if(safetyOnly&&autopilot.home) forceReturnHome(timeInfo().night?'night-return':'safety-return');
-      return;
+      const hd=autopilot.home&&bot.entity?Math.hypot(bot.entity.position.x-autopilot.home.x,bot.entity.position.z-autopilot.home.z):999;
+      if(safetyOnly&&autopilot.home&&hd>3.5) forceReturnHome(timeInfo().night?'night-return':'safety-return');
+      else if(safetyOnly&&autopilot.home&&timeInfo().night) chosen={skill:'sleep',reason:'at home at night: sleep instead of idle',params:{}};
+      else if(safetyOnly&&autopilot.home){ autoCurriculumState.lastStartAt=Date.now(); return; }
+      else if(!earlyMorning&&!timeInfo().night&&timeInfo().secToNight>240&&bot.health>6&&bot.food>6){
+        // Do not idle for a long retry cooldown: do useful near-home work instead.
+        for(const fb of ['gather_wood',...((bot.health>12&&bot.food>8)?['hunt_food']:[]),...((itemCount('wooden_pickaxe')||itemCount('stone_pickaxe')||itemCount('iron_pickaxe')||(autopilot.memory.chestContents||[]).some(i=>i.name.endsWith('_pickaxe')))?['gather_stone']:[]),...((itemCount('oak_sapling')||(autopilot.memory.chestContents||[]).some(i=>i.name==='oak_sapling'))?['plant_saplings']:[]),...((chestBlockExists()&&hasDepositableSurplus())?['deposit_chest']:[])]){
+          if(allowed.has(fb)&&!retryInfo(fb)?.active){
+            chosen={skill:fb,reason:'idle fallback while primary skill is in retry cooldown',params:fb.startsWith('gather_')?{count:6,maxDistance:32,nearHomeOnly:true}:fb==='hunt_food'?{count:2,searchRadius:16,nearHomeOnly:true,maxDistance:16}:{}};
+            break;
+          }
+        }
+      }
+      if(!chosen) return;
+    }
+    if(chosen.skill==='sleep'&&!timeInfo().night){
+      const hd=autopilot.home&&bot.entity?Math.hypot(bot.entity.position.x-autopilot.home.x,bot.entity.position.z-autopilot.home.z):999;
+      if(hd<=3.5){ autoCurriculumState.lastStartAt=Date.now(); return; }
+      chosen={skill:'go_home',reason:'evening: return home and wait for night',params:{}};
     }
     const chosenHomeDist=autopilot.home&&bot.entity?Math.hypot(bot.entity.position.x-autopilot.home.x,bot.entity.position.z-autopilot.home.z):999;
-    if(chosen.skill==='go_home'&&chosenHomeDist<=3.5&&!timeInfo().night){
-      autoCurriculumState.lastStartAt=Date.now();
-      return;
+    if(chosen.skill==='go_home'&&(isInsideHouse()||chosenHomeDist<=4.5)&&!timeInfo().night){
+      let fallback=null;
+      const criticalHunt=(cur.next||[]).find(proposal=>proposal.skill==='hunt_food'&&proposal.params?.criticalRecovery);
+      if(criticalHunt&&(!retryInfo('hunt_food')?.active||retryInfo('hunt_food')?.class==='critical')) fallback={...criticalHunt,params:{...criticalHunt.params,force:retryInfo('hunt_food')?.class==='critical'}};
+      else if(!earlyMorning&&!safetyOnly&&timeInfo().secToNight>240&&bot.health>6&&bot.food>6){
+        for(const fb of ['gather_wood',...((bot.health>12&&bot.food>8)?['hunt_food']:[]),...((itemCount('wooden_pickaxe')||itemCount('stone_pickaxe')||itemCount('iron_pickaxe')||(autopilot.memory.chestContents||[]).some(i=>i.name.endsWith('_pickaxe')))?['gather_stone']:[]),...((itemCount('oak_sapling')||(autopilot.memory.chestContents||[]).some(i=>i.name==='oak_sapling'))?['plant_saplings']:[]),...((chestBlockExists()&&hasDepositableSurplus())?['deposit_chest']:[])]){
+          if(allowed.has(fb)&&!retryInfo(fb)?.active){ fallback={skill:fb,reason:'at-home idle fallback instead of waiting out retry cooldown',params:fb.startsWith('gather_')?{count:6,maxDistance:32,nearHomeOnly:true}:fb==='hunt_food'?{count:2,searchRadius:16,nearHomeOnly:true,maxDistance:16}:{}}; break; }
+        }
+      }
+      if(!fallback){ autoCurriculumState.lastStartAt=Date.now(); return; }
+      chosen=fallback;
     }
     autoCurriculumState.lastStartAt=Date.now(); autoCurriculumState.lastSkill=chosen.skill;
     console.log('auto-curriculum start',chosen.skill,chosen.reason,'params',JSON.stringify(chosen.params||{}));
@@ -3149,6 +5822,33 @@ function autoCurriculumTick(){
   }catch(e){ console.log('auto-curriculum fail',String(e.message||e)); }
 }
 setInterval(autoCurriculumTick,5000);
+// Open-pit / chunk digging: resume the current 4-layer range after restart,
+// and automatically start the next range below when one range completes.
+// Manual cancelSkill disables this until chunk_dig is started manually again.
+let chunkDigAutoLastStartAt=0;
+function chunkDigAutoTick(){
+  try{
+    if(!cfg.chunkDig||!cfg.idleOnly||!bot.entity?.position||bot.health===undefined||bot.health<=0) return;
+    if(autopilot.memory?.chunkDigAuto===false) return;
+    if(Date.now()-chunkDigAutoLastStartAt<15000) return;
+    if(autopilot.skills.some(x=>x.status==="running")||autopilot.tasks.some(t=>t.status==="running")||autopilot.manualBusy>0) return;
+    const last=[...autopilot.skills].reverse().find(x=>x.name==="chunk_dig");
+    if(last&&last.status==="failed"&&Date.now()-(last.endedAt||last.updatedAt||0)<(/chest full/i.test(String(last.reason||''))?300000:60000)) return;
+    const st=chunkDigLoadState();
+    if(!st||st.chunkX===undefined||st.chunkZ===undefined||st.yTop===undefined||st.yBottom===undefined) return;
+    const total=st.bounds?(Math.abs(st.bounds.xMax-st.bounds.xMin)+1)*(Math.abs(st.bounds.zMax-st.bounds.zMin)+1)*(st.yTop-st.yBottom+1):16*16*(st.yTop-st.yBottom+1);
+    let yTop=st.yTop,yBottom=st.yBottom,reset=false;
+    if(st.complete||st.nextIndex>=total){
+      if(yBottom<=-64) return;
+      yTop=yBottom-1; yBottom=Math.max(-64,yTop-3); reset=true;
+    }
+    chunkDigAutoLastStartAt=Date.now();
+    apEvent("chunk-dig-auto-next","chunk "+st.chunkX+","+st.chunkZ+" y "+yTop+".."+yBottom+" reset="+reset+" prevComplete="+!!st.complete+" prevIndex="+st.nextIndex+"/"+total);
+    const r=runSkill("chunk_dig",{chunkX:st.chunkX,chunkZ:st.chunkZ,bounds:st.bounds||null,yTop,yBottom,maxBlocks:10000,chest:(autopilot.memory?.chunkDigNoChest||fs.existsSync('no_chest.flag'))?null:[{x:-200,y:68,z:258},{x:-192,y:68,z:259},{x:-192,y:68,z:257}],reset,force:true,timeoutMs:900000,autoNext:true});
+    if(!r.ok) apEvent("chunk-dig-auto-next-deferred",String(r.error||"unknown"));
+  }catch(e){ console.log("chunk-dig auto-next fail",String(e.message||e)); }
+}
+setInterval(chunkDigAutoTick,5000);
 
 function commanderSummary(){
   const o=observation(); const inv={}; for(const i of o.inventory) inv[i.name]=(inv[i.name]||0)+i.count;
@@ -3170,16 +5870,35 @@ function commanderSummary(){
     recentFailures:(autopilot.memory.failures||[]).slice(-5),curriculum:curriculum(),skillLibrary:autopilot.memory.skillLibrary||{},execution:executionStatus(),intervention:interventionStatus()};
 }
 
+
+function collectPassableName(name){ return ['air','cave_air','short_grass','fern','large_fern','snow','pink_petals'].includes(name); }
+function collectApproachPositions(pos,allowLeaves=false){
+  const out=[];
+  for(const dy of [-3,-2,-1,0,1,2]) for(let dx=-2;dx<=2;dx++) for(let dz=-2;dz<=2;dz++){
+    if(!dx&&!dz) continue;
+    const feet=pos.offset(dx,dy,dz), head=feet.offset(0,1,0), floor=feet.offset(0,-1,0);
+    const fb=bot.blockAt(floor);
+    const pass=n=>collectPassableName(n)||(allowLeaves&&n.endsWith('_leaves')); if(!pass(blockName(feet))||!pass(blockName(head))) continue;
+    if(!fb||fb.boundingBox!=='block'||(!allowLeaves&&fb.name.endsWith('_leaves'))||fb.name.endsWith('_log')||['lava','water'].includes(fb.name)) continue;
+    const center=pos.offset(0.5,0.5,0.5), stand=feet.offset(0.5,0,0.5);
+    if(stand.distanceTo(center)>4.4) continue;
+    out.push({x:feet.x+0.5,y:feet.y,z:feet.z+0.5,dist:bot.entity.position.distanceTo(stand)});
+  }
+  return out.sort((a,b)=>a.dist-b.dist);
+}
 async function handle(req) {
   if (cfg.token && req.token !== cfg.token) throw new Error('bad token');
   if(cfg.idleOnly){
-    const allowed=new Set(['observe','lidar','plan','autopilot','listSkills','skillStatus','commanderSummary','curriculum','skillLibrary','listTasks','stop','clearGoal','setGoal','quit',...(cfg.idleEat?['eatBest']:[]),...(cfg.idlePoppy?['idlePoppy']:[]),...(cfg.idleSleep?['idleSleep']:[]),'chatParse','interventionStatus','executionStatus','executionSelfTest']);
+    const allowed=new Set(['observe','perception','lidar','plan','say','find','autopilot','listSkills','skillStatus','commanderSummary','curriculum','skillLibrary','listTasks','stop','clearGoal','setGoal','quit',...(cfg.idleEat?['eatBest']:[]),...(cfg.idlePoppy?['idlePoppy']:[]),...(cfg.idleSleep?['idleSleep']:[]),...(cfg.chunkDig?['runSkill','cancelSkill','dig','goto','control','chest','block','place','climbOutDeposit','setMemory']:[]),'chatParse','interventionStatus','executionStatus','executionSelfTest','optMetrics']);
     if(!allowed.has(req.cmd)) throw new Error('idle-only mode: command not allowed: '+req.cmd);
     if(req.cmd==='setGoal' && !['idle','goto'].includes(req.type||'idle')) throw new Error('idle-only mode: only idle/goto goals allowed');
+    if(req.cmd==='runSkill' && !(cfg.chunkDig&&req.skill==='chunk_dig')) throw new Error('idle-only mode: only chunk_dig skill allowed');
   }
   switch (req.cmd) {
     case 'escape': { const start=bot.entity.position.clone(); discardAllExecutions('escape-command',{scheduleRetry:false}); autopilot.manualBusy=0; try{bot.pathfinder.stop();}catch(_){} clearControls(); await clearHeadObstacles('escape').catch(()=>[]); const angles=[0,Math.PI/2,Math.PI,3*Math.PI/2,Math.PI/4,3*Math.PI/4,5*Math.PI/4,7*Math.PI/4]; let best=null; for(const a of angles){ const tx=start.x+Math.cos(a)*14,tz=start.z+Math.sin(a)*14; const plan=planAStar({x:tx,y:start.y,z:tz}); const score=plan&&plan.waypoints?plan.waypoints.length:999; if(!best||score<best.score) best={a,tx,tz,score}; } const dest=clampHomeTarget({x:best.tx,y:start.y,z:best.tz}); autopilot.blacklist.push({x:Math.floor(start.x),z:Math.floor(start.z),until:Date.now()+180000,reason:'escape'}); recordFailure('stuck','escape-command'); autopilot.exploreTarget=dest; autopilot.exploreUntil=Date.now()+20000; const task=addTask('goto',{x:dest.x,y:dest.y,z:dest.z,range:2},90,120000,{skillName:'goto',force:true}); autopilot.pathKey=''; directMoveToward(dest,true); return {ok:true,start:{x:start.x,y:start.y,z:start.z},dest,planScore:best.score,task}; }
     case 'observe': return observation();
+    case 'perception': return perceptionSnapshot();
+    case 'block': { const pos=new Vec3(req.x,req.y,req.z); const b=bot.blockAt(pos); return {x:req.x,y:req.y,z:req.z,name:b?b.name:null,state:b?b.getProperties():null}; }
     case 'lidar': return computeLidar();
     case 'plan': return planAStar({x:req.x,y:req.y??bot.entity.position.y,z:req.z});
     case 'setGoal': {
@@ -3217,6 +5936,7 @@ async function handle(req) {
     case 'listTasks': return {tasks:autopilot.tasks,currentTaskId:autopilot.currentTaskId,execution:executionStatus(),events:autopilot.events.slice(-20)};
     case 'executionStatus': return executionStatus();
     case 'executionSelfTest': return runExecutionSelfTests();
+    case 'optMetrics': return optMetrics;
     case 'stop': discardAllExecutions('stopped by commander',{scheduleRetry:false}); autopilot.manualHoldUntil=Date.now()+15000; clearControls(); try{bot.pathfinder.stop();}catch(_){} return { ok: true, autopilot:autopilotState() };
     case 'control': {
       lastControlAt = Date.now();
@@ -3247,13 +5967,19 @@ async function handle(req) {
       const before={position:{x:bot.entity.position.x,y:bot.entity.position.y,z:bot.entity.position.z},hp:bot.health,food:bot.food,inventory:invSummary()};
       try{ decisionLog('intentional-respawn',{reason:'瀕死・空腹・食料なし・帰還不能のため意図的リスポーン',before}); }catch(_){}
       discardAllExecutions('intentional-respawn',{scheduleRetry:false}); autopilot.manualHoldUntil=Date.now()+60000;
+      if(cfg.host==='127.0.0.1'&&cfg.port===25565&&!cfg.idleOnly){
+        try{
+          const fifo=require('path').join(require('os').homedir(),'mc-server','console.in');
+          fs.appendFileSync(fifo,'kill '+cfg.username+'\n');
+          for(let i=0;i<30&&bot.health<20;i++) await new Promise(r=>setTimeout(r,500));
+          autopilot.manualHoldUntil=0;
+          return {ok:bot.health>=20,method:'local-console',before,position:bot.entity.position,hp:bot.health,food:bot.food,inventory:invSummary()};
+        }catch(e){ console.log('local console respawn fail',String(e.message||e)); }
+      }
       await clearHeadObstacles('intentional-respawn').catch(()=>[]);
       for(let i=0;i<10&&bot.health<=4;i++){
         bot.setControlState('jump',true);
         await new Promise(r=>setTimeout(r,380));
-        const bp=bot.entity.position.floored();
-        const item=bot.inventory.items().find(x=>['dirt','cobblestone'].includes(x.name));
-        if(item){ try{ await bot.equip(item,'hand'); const ref=bot.blockAt(bp.offset(0,-1,0)); if(ref) await bot.placeBlock(ref,new Vec3(0,1,0)); }catch(_){} }
         bot.setControlState('jump',false);
         await new Promise(r=>setTimeout(r,250));
       }
@@ -3284,7 +6010,7 @@ async function handle(req) {
       }
       await equipToolFor(block);
       await bot.lookAt(pos.offset(0.5, 0.5, 0.5), true);
-      await bot.dig(block);
+      await safeDig(block);
       return { ok: true };
     }
     case 'equip': {
@@ -3312,30 +6038,75 @@ async function handle(req) {
       const names=new Set(req.names||[]); const want=req.count||1; let got=0; const errors=[]; const collectDeadline=Date.now()+Math.min(req.timeoutMs||50000,90000); const cancelToken=req.cancelToken||null;
       for(let iter=0;iter<want*4 && got<want && Date.now()<collectDeadline;iter++) {
         throwIfCancelled(cancelToken);
-        const blocks=bot.findBlocks({matching:b=>names.has(b.name),maxDistance:req.maxDistance||48,count:600})
-          .filter(pos=>pos.y<=bot.entity.position.y+3&&pos.y>=bot.entity.position.y-2&&!(autopilot.home&&Math.hypot(pos.x-autopilot.home.x,pos.z-autopilot.home.z)<7&&pos.y<autopilot.home.y)&&[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0]].some(d=>{const a=bot.blockAt(pos.offset(d[0],d[1],d[2])); return a&&!isSolid(a.name);}))
-          .sort((a,b)=>(Math.hypot(a.x-bot.entity.position.x,a.z-bot.entity.position.z)+Math.abs(a.y-bot.entity.position.y)*2)-(Math.hypot(b.x-bot.entity.position.x,b.z-bot.entity.position.z)+Math.abs(b.y-bot.entity.position.y)*2));
-        if(!blocks.length) break;
+        const logMode=[...names].some(n=>n.endsWith('_log'));
+        let found=bot.findBlocks({matching:b=>names.has(b.name),maxDistance:req.maxDistance||48,count:600})
+          .filter(pos=>(!req.homeMaxDistance||!autopilot.home||Math.hypot(pos.x-autopilot.home.x,pos.z-autopilot.home.z)<=req.homeMaxDistance)&&(!logMode||!autopilot.home||(pos.y>=autopilot.home.y-2&&pos.y<=autopilot.home.y+6&&pos.x<=autopilot.home.x+6&&pos.z>=autopilot.home.z-8))&&pos.y<=bot.entity.position.y+(logMode?6:4)&&pos.y>=bot.entity.position.y-(logMode?6:8)&&!(autopilot.home&&Math.hypot(pos.x-autopilot.home.x,pos.z-autopilot.home.z)<7&&pos.y<autopilot.home.y-1)&&(!logMode&&autopilot.home?(pos.y>=autopilot.home.y-4&&pos.z>=autopilot.home.z-2&&pos.x<=autopilot.home.x+2&&!(pos.x>=autopilot.home.x-4&&pos.x<=autopilot.home.x+2&&pos.z>=autopilot.home.z-1&&pos.z<=autopilot.home.z+9&&pos.y<autopilot.home.y-1)&&!(pos.x>autopilot.home.x+1&&pos.z>=autopilot.home.z+2&&pos.z<=autopilot.home.z+10&&pos.y<autopilot.home.y-1)):true)&&collectApproachPositions(pos,logMode).length);
+        if(logMode){
+          const lowest=new Map();
+          for(const pos of found){ const k=pos.x+','+pos.z; if(!lowest.has(k)||pos.y<lowest.get(k).y) lowest.set(k,pos); }
+          found=[...lowest.values()];
+        }
+        if(!logMode){
+          found=found.filter(pos=>{
+            const aps=collectApproachPositions(pos,logMode);
+            const below=blockName(pos.offset(0,-1,0));
+            const dropSafe=isHouseSolid(below)||aps.some(ap=>ap.y>=pos.y-1&&ap.y<=pos.y+1);
+            return dropSafe&&aps.some(ap=>ap.y>=pos.y&&ap.y<=pos.y+1);
+          });
+        }
+        const approachCache=new Map(found.map(pos=>[pos.x+','+pos.y+','+pos.z,collectApproachPositions(pos,logMode)]));
+        const collectScore=pos=>{ const ap=approachCache.get(pos.x+','+pos.y+','+pos.z)||[]; const near=ap.length?ap[0].dist:99;
+          const blocked=(autopilot.blacklist||[]).some(c=>Date.now()<c.until&&Math.abs(pos.x-c.x)<=1&&Math.abs(pos.z-c.z)<=1)?25:0;
+          const danger=(autopilot.memory.dangerZones||[]).some(d=>Math.hypot(pos.x-d.x,pos.z-d.z)<=3)?8:0;
+          const homePenalty=autopilot.home?Math.max(0,Math.hypot(pos.x-autopilot.home.x,pos.z-autopilot.home.z)-40)*2:0;
+          const belowName=blockName(pos.offset(0,-1,0));
+          const cliffPenalty=(!logMode&&!isHouseSolid(belowName))?30:0;
+          const westCliff=(autopilot.home&&pos.x<autopilot.home.x-12)?40:0; const lowPenalty=Math.max(0,bot.entity.position.y-pos.y-1)*12;
+          const eastCliff=(autopilot.home&&pos.x>autopilot.home.x+3&&pos.y<autopilot.home.y-2)?60:0;
+          const hostilePenalty=Object.values(bot.entities).filter(e=>e&&e.position&&HOSTILES.has(e.name)).some(h=>Math.hypot(pos.x-h.position.x,pos.z-h.position.z)<12&&Math.abs(pos.y-h.position.y)<6)?80:0;
+          const sectorPenalty=(autopilot.memory.avoidSectors||[]).some(sec=>sec.until>Date.now()&&Math.abs(((Math.atan2(pos.z-bot.entity.position.z,pos.x-bot.entity.position.x)-sec.angle+Math.PI*3)%(Math.PI*2))-Math.PI)<0.6)?30:0;
+          return near+Math.abs(pos.y-bot.entity.position.y)*2+blocked+danger+homePenalty+cliffPenalty+westCliff+lowPenalty+eastCliff+hostilePenalty+sectorPenalty; };
+        const blocks=found.sort((a,b)=>collectScore(a)-collectScore(b));
+        if(!blocks.length){ errors.push('no reachable '+(logMode?'trunk-base log':'block')+' with adjacent standing spot'); break; }
         let done=false;
-        for(const pos of blocks) {
+        for(const pos of blocks.slice(0,24)) {
           throwIfCancelled(cancelToken);
           try {
-            await gotoPos(pos.x,pos.y,pos.z,2,15000,cancelToken); if(bot.entity.position.distanceTo(pos)>4.5) continue;
+            if(bot.entity.position.distanceTo(pos.offset(0.5,0.5,0.5))>4.5){
+              let approached=false, approachError=null;
+              for(const ap of (approachCache.get(pos.x+','+pos.y+','+pos.z)||collectApproachPositions(pos,logMode)).slice(0,6)){
+                throwIfCancelled(cancelToken);
+                try{
+                  const apDist=bot.entity.position.distanceTo(new Vec3(ap.x,ap.y,ap.z));
+                  if(apDist>14){
+                    const steps=Math.ceil(apDist/10);
+                    for(let si=1;si<steps;si++){
+                      throwIfCancelled(cancelToken);
+                      const f=si/steps, sx=bot.entity.position.x+(ap.x-bot.entity.position.x)*f, sz=bot.entity.position.z+(ap.z-bot.entity.position.z)*f;
+                      try{ await gotoPos(sx,bot.entity.position.y,sz,2,Math.max(4000,Math.min(12000,collectDeadline-Date.now())),cancelToken); }catch(e){ throwIfCancelled(cancelToken); }
+                    }
+                  }
+                  await gotoPos(ap.x,ap.y,ap.z,1,Math.max(5000,Math.min(18000,collectDeadline-Date.now())),cancelToken);
+                }catch(e){ throwIfCancelled(cancelToken); approachError=e; }
+                if(bot.entity.position.distanceTo(pos.offset(0.5,0.5,0.5))<=4.5){ approached=true; break; }
+              }
+              if(!approached) throw new Error('approach failed '+blockName(pos)+' at '+pos.x+','+pos.y+','+pos.z+': '+String(approachError?.message||'out of reach'));
+            }
             const block=bot.blockAt(pos); if(!block||!names.has(block.name)) continue;
             await equipToolFor(block); throwIfCancelled(cancelToken); await bot.lookAt(pos.offset(0.5,0.5,0.5),true); const beforeInv=invSummary().reduce((a,i)=>a+i.count,0); await bot.dig(block); throwIfCancelled(cancelToken); done=true;
             await new Promise(r=>setTimeout(r,600));
             for(let pi=0;pi<16;pi++){
               throwIfCancelled(cancelToken);
               if(invSummary().reduce((a,i)=>a+i.count,0)>beforeInv) break;
-              const drop=Object.values(bot.entities).filter(e=>e&&e.position&&e.name==='item'&&e.position.distanceTo(bot.entity.position)<10).sort((a,b)=>a.position.distanceTo(bot.entity.position)-b.position.distanceTo(bot.entity.position))[0];
+              const drop=Object.values(bot.entities).filter(e=>e&&e.position&&e.name==='item'&&e.position.distanceTo(bot.entity.position)<6&&Math.abs(e.position.y-bot.entity.position.y)<=2.5&&(!autopilot.home||e.position.y>=autopilot.home.y-4)).sort((a,b)=>a.position.distanceTo(bot.entity.position)-b.position.distanceTo(bot.entity.position))[0];
               if(!drop) break;
-              directMoveToward(drop.position,true); bot.setControlState('jump',true);
+              directMoveToward(drop.position,bot.food>12); bot.setControlState('jump',drop.position.y>bot.entity.position.y+0.4);
               await new Promise(r=>setTimeout(r,300));
             }
             clearControls();
-            try{ await gotoPos(pos.x,pos.y+1,pos.z,0,5000,cancelToken); }catch(e){throwIfCancelled(cancelToken);}
+            if(isHouseSolid(blockName(pos.offset(0,-1,0)))){ try{ await gotoPos(pos.x,pos.y+1,pos.z,0,5000,cancelToken); }catch(e){throwIfCancelled(cancelToken);} }
             await pickupNearby(cancelToken).catch(e=>{throwIfCancelled(cancelToken);}); const afterInv=invSummary().reduce((a,i)=>a+i.count,0); if(afterInv>beforeInv) got++; else errors.push('dug but no pickup at '+pos); break;
-          } catch(e){throwIfCancelled(cancelToken); errors.push(String(e.message||e)); autopilot.blacklist.push({x:pos.x,z:pos.z,until:Date.now()+180000});}
+          } catch(e){throwIfCancelled(cancelToken); errors.push(String(e.message||e)); autopilot.blacklist.push({x:pos.x,z:pos.z,until:Date.now()+60000});}
         }
         await pickupNearby(cancelToken);
         if(!done) break;
@@ -3387,7 +6158,72 @@ async function handle(req) {
       if(furnace.outputItem()) await furnace.takeOutput();
       furnace.close(); return {inventory:invSummary()};
     }
-    case 'say': bot.chat(String(req.text||'')); return {ok:true};
+
+    case 'climbOutDeposit': {
+      discardAllExecutions('climb-out-deposit',{scheduleRetry:false});
+      autopilot.goal={type:'idle'}; autopilot.currentTaskId=null;
+      autopilot.manualBusy=(autopilot.manualBusy||0)+1;
+      const startY=bot.entity.position.y;
+      try{
+        let stair=null, water=null;
+        for(let round=0;round<8&&bot.entity.position.y<66;round++){
+          const beforeY=bot.entity.position.y;
+          const targetY=Math.min(68,Math.ceil(beforeY)+40);
+          stair=await chunkDigStairRecovery(null,targetY).catch(e=>{apEvent('climb-out-stair-fail',String(e.message||e));return false;});
+          apEvent('climb-out-stair',round+' '+String(stair)+' y '+beforeY.toFixed(1)+'->'+bot.entity.position.y.toFixed(1));
+          if(bot.entity.position.y>=66) break;
+          const waters=bot.findBlocks({matching:b=>b&&(b.name==='water'||b.name==='bubble_column'),maxDistance:8,count:100})||[];
+          const nearWater=waters.some(w=>Math.hypot(bot.entity.position.x-(w.x+0.5),bot.entity.position.z-(w.z+0.5))<12&&Math.abs(w.y-bot.entity.position.y)<=8);
+          if(nearWater){
+            water=await waterVerticalMove(68,null).catch(e=>({ok:false,error:String(e.message||e)}));
+            apEvent('climb-out-water',JSON.stringify(water));
+            if(bot.entity.position.y>=66) break;
+          }
+          if(bot.entity.position.y<=beforeY+1) break;
+        }
+        clearControls();
+        const deposited={}; const chestResults=[];
+        if(bot.entity.position.y>=60){
+          const chests=(bot.findBlocks({matching:b=>b&&['chest','trapped_chest'].includes(b.name),maxDistance:40,count:50})||[])
+            .sort((a,b)=>bot.entity.position.distanceTo(a)-bot.entity.position.distanceTo(b));
+          const keep=new Set(['netherite_pickaxe','diamond_pickaxe','iron_pickaxe','stone_pickaxe','wooden_pickaxe','golden_pickaxe','netherite_shovel','diamond_shovel','iron_shovel','stone_shovel','netherite_sword','diamond_sword','iron_sword','stone_sword','netherite_axe','diamond_axe','iron_axe','stone_axe','shield']);
+          for(const cp of chests){
+            const center=cp.offset(0.5,0.5,0.5);
+            let approached=bot.entity.position.distanceTo(center)<=4.5;
+            if(!approached){
+              for(const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1],[2,0],[-2,0],[0,2],[0,-2]]){
+                try{ await gotoPos(cp.x+dx+0.5,cp.y,cp.z+dz+0.5,0.7,20000,null); }catch(_){}
+                if(bot.entity.position.distanceTo(center)<=4.5){ approached=true; break; }
+              }
+            }
+            if(!approached){ chestResults.push({x:cp.x,y:cp.y,z:cp.z,error:'approach failed'}); continue; }
+            const block=bot.blockAt(cp);
+            if(!block||!['chest','trapped_chest'].includes(block.name)) continue;
+            await bot.lookAt(center,true).catch(()=>{});
+            let chest=null; const one={};
+            try{
+              chest=await withTimeout(bot.openChest(block),8000,'open deposit chest');
+              for(const item of [...bot.inventory.items()]){
+                if(keep.has(item.name)||FOOD_ITEM_NAMES.includes(item.name)) continue;
+                try{ await chest.deposit(item.type,null,item.count); one[item.name]=(one[item.name]||0)+item.count; deposited[item.name]=(deposited[item.name]||0)+item.count; }
+                catch(e){ if(/destination full/i.test(String(e.message||e))){ one.full=true; break; } one.error=String(e.message||e); }
+              }
+            }catch(e){ one.error=String(e.message||e); }
+            finally{ try{chest?.close();}catch(_){} }
+            chestResults.push({x:cp.x,y:cp.y,z:cp.z,deposited:one});
+            if(!bot.inventory.items().some(i=>!keep.has(i.name)&&!FOOD_ITEM_NAMES.includes(i.name))) break;
+          }
+        }
+        const remaining=invSummary();
+        const depText=Object.entries(deposited).map(([k,v])=>k+' '+v).join(', ')||'なし';
+        try{ bot.chat('地上へ戻ってチェストへ保管しました。入った物: '+depText+'。ツールと食料は残しています。'); }catch(_){}
+        return {ok:bot.entity.position.y>=60,startY,position:bot.entity.position,hp:bot.health,food:bot.food,stair,water,deposited,chestResults,remaining};
+      } finally {
+        clearControls();
+        autopilot.manualBusy=Math.max(0,(autopilot.manualBusy||1)-1);
+      }
+    }
+    case 'say': { const text=String(req.text||''); bot.chat(text); console.log('minecraft-chat-sent',JSON.stringify({time:new Date().toISOString(),message:text})); return {ok:true}; }
     case 'quit': clearControls(); setTimeout(() => process.exit(0), 500); return { ok: true };
     case 'equipBest': return {worn:await equipBest(),inventory:invSummary()};
     case 'eatBest': return cfg.idleOnly ? await eatIdleFood() : await eatBest();
@@ -3474,11 +6310,11 @@ const server = net.createServer(sock => {
       if (!line.trim()) continue;
       let req;
       try { req = JSON.parse(line); } catch (_) { send(sock, { ok: false, error: 'bad json' }); continue; }
-      if (['observe','stop','setGoal','clearGoal','setHome','autopilot','addTask','cancelTask','listTasks','executionStatus','executionSelfTest','interventionStatus'].includes(req.cmd)) {
+      if (['observe','stop','setGoal','clearGoal','setHome','autopilot','addTask','cancelTask','listTasks','executionStatus','executionSelfTest','interventionStatus','commanderSummary','curriculum','skillLibrary','listSkills','skillStatus','cancelSkill','runSkill','quit','lidar','plan','optMetrics','perception'].includes(req.cmd)) {
         try { send(sock, { id: req.id ?? null, ok: true, result: await handle(req) }); }
         catch (e) { send(sock, { id: req.id ?? null, ok: false, error: String(e.message || e) }); }
       } else {
-        requestChain = requestChain.then(async () => { const manualWork=['dig','craft','place','collect','chest','cook','activate','useItem','useOn','clearHead','fight','equipBest','eatBest'].includes(req.cmd); autopilot.manualBusy++; if(manualWork){ autopilot.exploreTarget=null; autopilot.exploreUntil=0; autopilot.manualHoldUntil=Date.now()+20000; } try{bot.pathfinder.stop();}catch(_){} clearControls(); try { send(sock, { id: req.id ?? null, ok: true, result: await handle(req) }); } catch (e) { send(sock, { id: req.id ?? null, ok: false, error: String(e.message || e) }); } finally { autopilot.manualBusy=Math.max(0,autopilot.manualBusy-1); if(manualWork) autopilot.manualHoldUntil=Date.now()+15000; autopilot.pathKey=''; } });
+        requestChain = requestChain.then(async () => { const manualWork=['goto','control','dig','craft','place','collect','chest','cook','activate','useItem','useOn','clearHead','fight','equipBest','eatBest'].includes(req.cmd); autopilot.manualBusy++; if(manualWork){ autopilot.exploreTarget=null; autopilot.exploreUntil=0; autopilot.manualHoldUntil=Date.now()+20000; } try{bot.pathfinder.stop();}catch(_){} clearControls(); try { send(sock, { id: req.id ?? null, ok: true, result: await handle(req) }); } catch (e) { send(sock, { id: req.id ?? null, ok: false, error: String(e.message || e) }); } finally { autopilot.manualBusy=Math.max(0,autopilot.manualBusy-1); if(manualWork) autopilot.manualHoldUntil=Date.now()+(req.cmd==='control'?600:3000); autopilot.pathKey=''; } });
         await requestChain;
       }
     }
@@ -3495,7 +6331,7 @@ bot.on('chat',(username,message)=>{ handleChatCommand('chat',username,message).c
 bot.on('whisper',(username,message)=>{ handleChatCommand('whisper',username,message).catch(e=>console.log('whisper handler failed',String(e.message||e))); });
 bot.on('wake',()=>{ try{handleIdleWake();}catch(e){console.log('idle wake handler failed',String(e.message||e));} });
 bot.once('spawn', () => {
-  autopilot.spawnedAt=Date.now();
+  autopilot.spawnedAt=Date.now(); autopilot.blacklist=[];
   console.log(`spawn pos=${bot.entity.position}`);
   if (cfg.viewer) {
     try {
@@ -3528,4 +6364,4 @@ bot.on('spawn', () => {
 bot.on('kicked', reason => { console.log('kicked', reason); try{ recordException('kicked','major',{reason:String(reason?.translate||reason||'')},{key:'kicked',cooldownMs:0,force:true}); }catch(_){} });
 bot.on('error', err => { console.log('error', err.message); try{ recordException('bot-error','warning',{message:String(err.message||err)},{key:'bot-error'}); }catch(_){} });
 bot.on('end', reason => { console.log('end', reason); try{ recordException('disconnect','major',{reason:String(reason||'')},{key:'disconnect',cooldownMs:0,force:true}); }catch(_){} clearControls(); setTimeout(() => process.exit(1), 1000); });
-setInterval(() => { if (Date.now() - lastControlAt > 3000) clearControls(); }, 500);
+setInterval(() => { if (Date.now() - lastControlAt > 3000 && !autopilot.skills.some(sk=>sk.name==="chunk_dig"&&sk.status==="running")) clearControls(); }, 500);

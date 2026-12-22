@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { execFile } = require('child_process');
 
 const dir = __dirname;
 const LOG_PORT = parseInt(process.env.LOG_PORT || '3010', 10);
@@ -12,8 +13,18 @@ const TAIL_BYTES = 256 * 1024;
 const MAX_CHUNK_BYTES = 256 * 1024;
 
 const SOURCES = {
+  chat: {
+    label: 'ゲーム内チャット',
+    file: path.join(dir, 'agent.out'),
+    chat: true,
+    tailBytes: 4 * 1024 * 1024,
+  },
+  journal: {
+    label: 'Bot実行ログ（systemd journal・最新）',
+    journalUnit: 'mc-ros-agent.service',
+  },
   agent_out: {
-    label: 'Bot実行ログ（agent.out・最新）',
+    label: 'Bot実行ログ（agent.out・旧）',
     file: path.join(dir, 'agent.out'),
   },
   agent_log: {
@@ -25,7 +36,7 @@ const SOURCES = {
     file: path.join(dir, 'decision.log'),
   },
   server: {
-    label: 'サーバーログ（latest.log）',
+    label: 'ローカルサーバーログ（latest.log）',
     file: path.resolve(dir, '../../mc-server/logs/latest.log'),
   },
 };
@@ -86,6 +97,21 @@ function redact(text) {
   return out;
 }
 
+function formatChatText(text) {
+  const out = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^(minecraft-chat-reply|minecraft-chat-sent|minecraft-chat)\s+(\{.*\})\s*$/);
+    if (!m) continue;
+    try {
+      const e = JSON.parse(m[2]);
+      const t = e.time ? new Date(e.time).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo', hour12: false }) : '';
+      if (m[1] === 'minecraft-chat') out.push(`[${t}] 受信 ${e.username || '?'}: ${e.message || ''}`);
+      else out.push(`[${t}] Bot送信${e.username ? ' → ' + e.username : ''}: ${e.message || ''}`);
+    } catch (_) {}
+  }
+  return out.length ? out.join('\n') + '\n' : '';
+}
+
 async function readLogChunk(sourceName, offsetParam) {
   const source = SOURCES[sourceName];
   let stat;
@@ -110,13 +136,13 @@ async function readLogChunk(sourceName, offsetParam) {
   let start;
   let reset = false;
   if (offsetParam === null || !Number.isFinite(offsetParam) || offsetParam < 0 || offsetParam > size) {
-    start = Math.max(0, size - TAIL_BYTES);
+    start = Math.max(0, size - (source.tailBytes || TAIL_BYTES));
     reset = offsetParam !== null;
   } else {
     start = Math.floor(offsetParam);
   }
 
-  const length = Math.min(size - start, MAX_CHUNK_BYTES);
+  const length = Math.min(size - start, source.chat ? (source.tailBytes || MAX_CHUNK_BYTES) : MAX_CHUNK_BYTES);
   if (length <= 0) {
     return {
       ok: true,
@@ -163,7 +189,7 @@ async function readLogChunk(sourceName, offsetParam) {
     if (lastNewline >= 0) {
       consumed -= view.length - (lastNewline + 1);
       view = view.subarray(0, lastNewline + 1);
-    } else if (view.length < MAX_CHUNK_BYTES) {
+    } else if (view.length < (source.chat ? (source.tailBytes || MAX_CHUNK_BYTES) : MAX_CHUNK_BYTES)) {
       consumed = 0;
       view = Buffer.alloc(0);
     }
@@ -179,8 +205,63 @@ async function readLogChunk(sourceName, offsetParam) {
     offset: start,
     nextOffset: start + consumed,
     reset,
-    text: redact(view.toString('utf8')),
+    text: redact(source.chat ? formatChatText(view.toString('utf8')) : view.toString('utf8')),
   };
+}
+
+function execJournal(args) {
+  return new Promise((resolve, reject) => {
+    execFile('journalctl', args, { maxBuffer: 1024 * 1024, timeout: 10000 }, (error, stdout, stderr) => {
+      if (error) reject(new Error(String(stderr || error.message || error).trim()));
+      else resolve(stdout);
+    });
+  });
+}
+
+async function readJournalChunk(sourceName, cursorParam) {
+  const source = SOURCES[sourceName];
+  const validCursor = typeof cursorParam === 'string' && /^[A-Za-z0-9_=;:.-]+$/.test(cursorParam);
+  const baseArgs = ['--user', '-u', source.journalUnit, '--no-pager', '-o', 'short-iso', '--show-cursor'];
+  let reset = !validCursor;
+  let output;
+  try {
+    output = await execJournal(validCursor ? [...baseArgs, `--after-cursor=${cursorParam}`] : [...baseArgs, '-n', '500']);
+  } catch (error) {
+    if (!validCursor) throw error;
+    reset = true;
+    output = await execJournal([...baseArgs, '-n', '500']);
+  }
+  let cursor = validCursor ? cursorParam : '';
+  const lines = output.split(/\r?\n/);
+  const kept = [];
+  for (const line of lines) {
+    if (line.startsWith('-- cursor: ')) cursor = line.slice('-- cursor: '.length).trim();
+    else if (line && line !== '-- No entries --') kept.push(line);
+  }
+  const text = kept.length ? redact(kept.join('\n') + '\n') : '';
+  return {
+    ok: true,
+    source: sourceName,
+    label: source.label,
+    exists: true,
+    size: Buffer.byteLength(text),
+    mtimeMs: Date.now(),
+    offset: cursorParam || '',
+    nextOffset: cursor,
+    reset,
+    text,
+  };
+}
+
+function currentTarget() {
+  const out = {};
+  try {
+    for (const line of fs.readFileSync(path.join(dir, 'agent.env'), 'utf8').split(/\r?\n/)) {
+      const i = line.indexOf('=');
+      if (i > 0 && ['MC_HOST', 'MC_PORT', 'MC_VERSION'].includes(line.slice(0, i))) out[line.slice(0, i)] = line.slice(i + 1).trim();
+    }
+  } catch (_) {}
+  return out;
 }
 
 const html = `<!DOCTYPE html>
@@ -200,6 +281,8 @@ const html = `<!DOCTYPE html>
   button{cursor:pointer}
   button:hover{background:#303746}
   button.active{background:#3a6ea5;border-color:#6aa6d8}
+  .navlink{display:inline-block;border:1px solid #454c5c;border-radius:6px;background:#262b36;color:#f2f2f2;padding:7px 10px;text-decoration:none}
+  .navlink:hover{background:#303746}
   button.paused{background:#8a5a1d;border-color:#c98a2d}
   label{display:inline-flex;gap:5px;align-items:center;color:#cfd5df}
   input[type="search"]{min-width:min(320px,80vw)}
@@ -221,6 +304,7 @@ const html = `<!DOCTYPE html>
 <header>
   <h1>Minecraft Bot ログ</h1>
   <nav class="tabs" id="tabs" aria-label="ログ種類"></nav>
+  <div class="controls"><a class="navlink" id="perceptionLink" href="#">Bot認識環境（GUI 3009）</a><a class="navlink" id="guiLink" href="#">操作GUI</a></div>
   <div class="controls">
     <button id="pause" type="button">一時停止</button>
     <label><input id="autoscroll" type="checkbox" checked> 自動スクロール</label>
@@ -243,8 +327,12 @@ const html = `<!DOCTYPE html>
 <main id="log" aria-live="off"></main>
 <script>
 const token = new URLSearchParams(location.search).get('token') || '';
+document.getElementById('perceptionLink').href = 'http://' + location.hostname + ':3009/?token=' + encodeURIComponent(token) + '#perception';
+document.getElementById('guiLink').href = 'http://' + location.hostname + ':3009/?token=' + encodeURIComponent(token);
 const sources = [
-  ['agent_out', 'Bot実行ログ（最新）'],
+  ['chat', 'ゲーム内チャット'],
+  ['journal', 'Bot実行ログ（systemd・最新）'],
+  ['agent_out', 'agent.out（旧）'],
   ['agent_log', 'agent.log'],
   ['decision', 'decision.log'],
   ['server', 'サーバー']
@@ -267,13 +355,14 @@ const autoscrollEl = document.getElementById('autoscroll');
 const searchEl = document.getElementById('search');
 const categoryEl = document.getElementById('category');
 
-let source = 'agent_out';
+let source = 'journal';
 let offset = null;
 let paused = false;
 let fetching = false;
 let lines = [];
 let fileSize = 0;
 let fileMtime = null;
+let targetInfo = {};
 let lastUpdated = null;
 let searchTimer = null;
 const MAX_LINES = 8000;
@@ -392,7 +481,7 @@ function updateStatus(shownOverride) {
     ' / 表示 ' + shown + '行（保持 ' + lines.length + '行）' +
     ' / ファイル ' + formatBytes(fileSize) +
     ' / 更新 ' + updated +
-    ' / ログ最終更新 ' + modified;
+    ' / ログ最終更新 ' + modified + (targetInfo.MC_HOST ? ' / 接続先 ' + targetInfo.MC_HOST + ':' + (targetInfo.MC_PORT || '') : '');
 }
 
 function markActiveTab() {
@@ -416,7 +505,7 @@ async function fetchLog() {
     const data = await response.json();
     if (data.source !== source) return;
     fileSize = data.size || 0;
-    fileMtime = data.mtimeMs;
+    fileMtime = data.mtimeMs; targetInfo = data.target || {};
     lastUpdated = new Date();
     if (data.reset) {
       lines = [];
@@ -496,14 +585,15 @@ const server = http.createServer(async (req, res) => {
   try {
     if (url.pathname === '/') return send(200, 'text/html; charset=utf-8', html);
     if (url.pathname === '/api/log') {
-      const source = url.searchParams.get('source') || 'agent_out';
+      const source = url.searchParams.get('source') || 'journal';
       if (!SOURCES[source]) {
         return send(400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'unknown source' }));
       }
       const rawOffset = url.searchParams.get('offset');
-      const offset = rawOffset === null ? null : Number(rawOffset);
-      const data = await readLogChunk(source, offset);
-      return send(200, 'application/json; charset=utf-8', JSON.stringify(data));
+      const data = SOURCES[source].journalUnit
+        ? await readJournalChunk(source, rawOffset)
+        : await readLogChunk(source, rawOffset === null ? null : Number(rawOffset));
+      data.target = currentTarget(); return send(200, 'application/json; charset=utf-8', JSON.stringify(data));
     }
     return send(404, 'text/plain; charset=utf-8', 'not found');
   } catch (error) {
