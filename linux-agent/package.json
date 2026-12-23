@@ -9,7 +9,7 @@
   "name": "minecraft-ros2-prototype-agent",
   "private": true,
   "scripts": {
-    "check": "node --check agent.js",
+    "check": "node --check agent.js && node ../tests/execution-self-test.js && node ../tests/chat-phrases-test.js",
     "start": "node agent.js"
   },
   "version": "0.1.0"

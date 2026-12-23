@@ -1,5 +1,8 @@
 const fs=require('fs'), vm=require('vm'), path=require('path');
 const src=fs.readFileSync(path.join(__dirname,'..','linux-agent','agent.js'),'utf8');
+// 同じ名前を2回定義すると、後ろの定義が前の定義を黙って置き換えてしまう
+const defined=[...src.matchAll(/^(?:async )?function\*? ([A-Za-z0-9_]+)|^(?:const|let|class) ([A-Za-z0-9_]+)/gm)].map(m=>m[1]||m[2]);
+const twice=defined.filter((n,i)=>defined.indexOf(n)!==i); if(twice.length) throw new Error('defined twice: '+twice.join(', '));
 const start=src.indexOf('// ===== Priority 1-3:');
 const end=src.indexOf('function setupMovements(){',start);
 if(start<0||end<0) throw new Error('helper segment not found');
@@ -17,7 +20,9 @@ const ctx={
 };
 ctx.globalThis=ctx;
 vm.createContext(ctx);
-vm.runInContext(src.slice(start,end),ctx,{filename:'execution-helpers.js'});
+// 自己テストは家の間取りの関数も使うので、定義だけ一緒に読み込む
+const definition=name=>{ const at=src.indexOf('\nfunction '+name+'('); if(at<0) throw new Error('function not found: '+name); return src.slice(at,src.indexOf('\n}',at)+2); };
+vm.runInContext(src.slice(start,end)+['housePlan','houseRequiredCells'].map(definition).join('\n'),ctx,{filename:'execution-helpers.js'});
 const result=ctx.runExecutionSelfTests();
 console.log(JSON.stringify(result,null,2));
 if(!result.ok) process.exit(1);
@@ -30,5 +35,6 @@ console.log('night-retry',rec);
 if(rec.class!=='night'||rec.fallbackAction!=='sleep'||!ctx.retryInfo('hunt_food').active) throw new Error('night retry failed');
 const rec2=ctx.scheduleRetry('hunt_food','timeout:no-prey-explore',{count:4,searchRadius:32});
 console.log('timeout-retry-after-night',rec2);
-if(rec2.failures!==2||rec2.nextParams.count!==2||rec2.nextParams.searchRadius!==16) throw new Error('timeout retry failed');
+// 獲物が見つからなかった時は、数を減らして探す範囲を広げる（agent.js の no-prey の扱い）
+if(rec2.failures!==2||rec2.nextParams.count!==1||rec2.nextParams.searchRadius!==44) throw new Error('timeout retry failed');
 console.log('ALL PRIORITY123 TESTS PASS');

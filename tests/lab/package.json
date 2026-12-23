@@ -1,0 +1,11 @@
+{
+  "name": "mincraft-bot-lab",
+  "private": true,
+  "description": "固定地形のテスト環境（ボット本体の動作には不要）",
+  "scripts": {
+    "lab": "node run.js"
+  },
+  "dependencies": {
+    "flying-squid": "1.12.0"
+  }
+}

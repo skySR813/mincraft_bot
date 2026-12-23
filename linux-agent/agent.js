@@ -9,6 +9,16 @@ const fs = require('fs');
 const mineflayer = require('mineflayer');
 const { Vec3 } = require('vec3');
 const { pathfinder, Movements, goals } = require('mineflayer-pathfinder');
+// ライブラリの不具合よけ: 探索が1回で終わらないと、途中経過の座標を整える処理が探索中のデータまで書き換え、
+// はしごの続きを見失って「道がない」と答えることがあった。結果はコピーして渡す。
+try {
+  const AStar=require('mineflayer-pathfinder/lib/astar'), makeResult=AStar.prototype.makeResult;
+  AStar.prototype.makeResult=function(status,node){
+    const result=makeResult.call(this,status,node);
+    result.path=result.path.map(m=>Object.assign(Object.create(Object.getPrototypeOf(m)),m,{toBreak:[...m.toBreak],toPlace:[...m.toPlace]}));
+    return result;
+  };
+} catch(e) { console.log('WARNING: pathfinder patch not applied',String(e.message||e)); }
 
 const cfg = {
   host: process.env.MC_HOST || '127.0.0.1',
@@ -34,6 +44,8 @@ const cfg = {
   idleSleepRadius: Math.min(12, Math.max(4, Number(process.env.MC_IDLE_SLEEP_RADIUS || 8))),
   chunkDig: process.env.MC_CHUNK_DIG === '1',
   noScaffold: process.env.MC_NO_SCAFFOLD !== '0',
+  digStairs: process.env.MC_DIG_STAIRS !== '0', // 1層に1個だけ掘り残して、らせん階段にする
+  digPauseMs: Math.max(0,Number(process.env.MC_DIG_PAUSE_MS||0)), // 1個掘るごとの休み。サーバーが重い時やチート対策に引っかかる時だけ増やす
 };
 const SCAFFOLD_MATERIALS=new Set(['stone','dirt','grass_block','cobblestone','cobbled_deepslate','andesite','granite','diorite','tuff','deepslate','tuff_bricks','polished_tuff','polished_andesite','polished_granite','polished_diorite','polished_deepslate','deepslate_bricks','deepslate_tiles','waxed_oxidized_copper','waxed_oxidized_cut_copper','oak_planks','spruce_planks','birch_planks','jungle_planks','acacia_planks','dark_oak_planks','mangrove_planks','cherry_planks','oak_log','spruce_log','birch_log','jungle_log','acacia_log','dark_oak_log','mangrove_log','cherry_log','sand','gravel','netherrack','end_stone','obsidian']);
 function noScaffold(){ return cfg.noScaffold || fs.existsSync('no_scaffold.flag'); }
@@ -57,7 +69,7 @@ function classifyOptFailure(reason){
   return 'generic';
 }
 function recordOptFailure(reason){ const c=classifyOptFailure(reason); optMetrics.failures[c]=(optMetrics.failures[c]||0)+1; recordOpt('failure:'+c); }
-setInterval(()=>{ try{ fs.writeFileSync('opt_metrics.json',JSON.stringify(optMetrics,null,2)); }catch(_){} },30000);
+setInterval(()=>{ try{ updateMotion(); fs.writeFileSync('opt_metrics.json',JSON.stringify(optMetrics,null,2)); }catch(_){} },30000);
 function placementAllowed(name,purpose=''){
   if(!noScaffold()) return true;
   if(cfg.chunkDig) return false;
@@ -71,6 +83,53 @@ const bot = mineflayer.createBot({
 });
 
 bot.loadPlugin(pathfinder);
+
+// ===== 動きの健康診断 =====
+// 数え方は tests/lab と同じ。停滞=動くはずの時に掘りも動きもしないまま2秒、落下=4マス以上、再計画=経路探索の回数。
+// opt_metrics.json の motion に入るので、更新の前後で本番の数字をそのまま並べて比べられる。
+const motion={digMinutes:0,dugPerMin:0,stalls:0,falls:0,maxFall:0,lastFall:null,replans:0,deaths:0,tickLossPct:0,loopMaxMs:0,cpuPct:0};
+optMetrics.motion=motion;
+const motionWindow={at:Date.now(),ticks:0,cpu:process.cpuUsage(),delay:require('perf_hooks').monitorEventLoopDelay({resolution:10})};
+let lastDigAt=0;
+function movementExpected(){
+  const g=autopilot.goal||{};
+  if(g.type==='goto') return true;
+  if(g.type==='follow'){ const e=bot.players[g.username]?.entity; return !!e?.position&&e.position.distanceTo(bot.entity.position)>4; }
+  return autopilot.skills.some(s=>s.name==='chunk_dig'&&s.status==='running');
+}
+// 直近30秒ぶんの値。tickLossPct は「止まっていて捨てられた移動計算」の割合で、数%を超えたらPCの処理が追いついていない。
+function updateMotion(){
+  const w=motionWindow, now=Date.now(), ms=Math.max(1,now-w.at), cpu=process.cpuUsage(w.cpu);
+  if(bot.entity) motion.tickLossPct=Math.round(Math.max(0,100-w.ticks/(ms/50)*100)*10)/10;
+  motion.loopMaxMs=Math.round(w.delay.max/1e6); motion.cpuPct=Math.round((cpu.user+cpu.system)/ms)/10;
+  if(autopilot.skills.some(s=>s.name==='chunk_dig'&&s.status==='running')) motion.digMinutes=Math.round((motion.digMinutes+ms/60000)*100)/100;
+  if(motion.digMinutes) motion.dugPerMin=Math.round((optMetrics.counters.digDug||0)/motion.digMinutes);
+  w.at=now; w.ticks=0; w.cpu=process.cpuUsage(); w.delay.reset();
+}
+bot.once('spawn',()=>{
+  let anchor=bot.entity.position.clone(), anchorAt=Date.now(), counted=false, groundY=anchor.y, fastest=0;
+  Object.assign(motionWindow,{at:Date.now(),ticks:0,cpu:process.cpuUsage()}); motionWindow.delay.enable(); motionWindow.delay.reset();
+  bot.on('physicsTick',()=>{
+    const p=bot.entity.position, now=Date.now(); motionWindow.ticks++;
+    if(p.distanceTo(anchor)>0.5||bot.targetDigBlock||now-lastDigAt<600){ anchor=p.clone(); anchorAt=now; counted=false; }
+    else if(!counted&&now-anchorAt>2000){ if(movementExpected()){ counted=true; motion.stalls++; } else anchorAt=now; }
+    fastest=Math.min(fastest,bot.entity.velocity.y);
+    if(bot.entity.onGround||bot.entity.isInWater){
+      const drop=groundY-p.y;
+      // はしごや水中の下降は遅いので、速さで本当の落下だけを拾う
+      if(drop>=3.9&&fastest<-0.65){
+        motion.falls++; motion.maxFall=Math.max(motion.maxFall,Math.round(drop));
+        motion.lastFall={from:Math.round(groundY),to:Math.round(p.y),x:Math.round(p.x),z:Math.round(p.z),at:new Date().toISOString()};
+        apEvent('fall',`${Math.round(drop)} blocks at ${Math.round(p.x)},${Math.round(p.z)} y ${groundY.toFixed(1)}->${p.y.toFixed(1)} phase ${chunkDigRuntime?.phase||autopilot.goal?.type||'?'}`);
+      }
+      groundY=p.y; fastest=0;
+    }
+  });
+  bot.on('forcedMove',()=>{ groundY=bot.entity.position.y; fastest=0; });
+  bot.on('path_update',r=>{ if(r.status!=='partial') motion.replans++; });
+  bot.on('death',()=>{ motion.deaths++; });
+});
+
 let lastControlAt = 0;
 let requestChain = Promise.resolve();
 let controlTimer = null;
@@ -314,9 +373,8 @@ function perceptionSnapshot() {
   try {
     const st = chunkDigLoadState();
     if (st && st.chunkX !== undefined) {
-      const cells = st.bounds
-        ? openPitCells(st.bounds.xMin, st.bounds.xMax, st.bounds.zMin, st.bounds.zMax, st.yTop, st.yBottom)
-        : chunkDigCells(st.chunkX, st.chunkZ, st.yTop, st.yBottom);
+      const pit = chunkDigBox(st);
+      const cells = openPitCells(pit.xMin, pit.xMax, pit.zMin, pit.zMax, st.yTop, st.yBottom);
       const idx = Math.min(st.nextIndex || 0, cells.length);
       const derivedTarget = idx < cells.length ? cells[idx] : null;
       const target = chunkDigRuntime?.target || derivedTarget;
@@ -441,6 +499,9 @@ function withTimeout(promise,ms,label){ return Promise.race([promise,new Promise
 function throwIfCancelled(token){
   if(token&&token.cancelled) throw new Error('cancelled: '+(token.reason||'execution cancelled'));
 }
+// 目的地を消してその場で止まる。pathfinder.stop() は「次のマスに着いたら止まる」ので、
+// 引っかかっている時は何秒も押し続けてしまう。
+function haltPath(){ try{ bot.pathfinder.setGoal(null); }catch(_){} }
 function clearControls() {
   for (const c of ['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak']) {
     try { bot.setControlState(c, false); } catch (_) {}
@@ -450,6 +511,26 @@ function clearControls() {
 
 function itemCount(name) { return bot.inventory.items().filter(i=>i.name===name).reduce((a,i)=>a+i.count,0); }
 function invSummary() { return bot.inventory.items().map(i=>({name:i.name,count:i.count})); }
+
+// エンチャントは {enchantments:[{id,level}]} の形で届くが、ライブラリは [{name,lvl}] を期待していて、
+// そのままだと掘る時間の計算が毎回エラーになる（エンチャントなしより遅い予備の掘り方に落ちる）。読める形に直して渡す。
+let enchantNames=null; // サーバーが接続時に送ってくる「番号→名前」の表
+bot._client.on('registry_data',packet=>{
+  if(String(packet?.id||'').replace('minecraft:','')==='enchantment'&&Array.isArray(packet.entries)) enchantNames=packet.entries.map(e=>String(e.key||'').replace('minecraft:',''));
+});
+function itemEnchants(item){
+  if(!item) return [];
+  if(!item.componentMap){ try{ return Array.isArray(item.enchants)?item.enchants:[]; }catch(_){ return []; } }
+  const raw=item.componentMap.get('enchantments')?.data, list=Array.isArray(raw)?raw:(raw?.enchantments||[]);
+  return list.map(e=>({name:e.name||enchantNames?.[e.id]||bot.registry.enchantments?.[e.id]?.name||null,lvl:e.lvl??e.level??0})).filter(e=>e.name);
+}
+bot.once('spawn',()=>{
+  bot.digTime=block=>{
+    const held=bot.heldItem, head=bot.inventory.slots[bot.getEquipmentDestSlot('head')];
+    return block.digTime(held?held.type:null,bot.game.gameMode==='creative',['water','flowing_water'].includes(bot._getBlockAtEyeLevel()?.name),
+      !bot.entity.onGround,[...itemEnchants(held),...itemEnchants(head)],bot.entity.effects);
+  };
+});
 
 const TOOL_TIER={netherite:6,diamond:5,iron:4,stone:3,golden:2,wooden:1};
 async function equipToolFor(block){
@@ -468,6 +549,7 @@ async function equipToolFor(block){
 }
 async function safeDig(block,token=null){
   throwIfCancelled(token);
+  lastDigAt=Date.now();
   try{
     await withTimeout(bot.dig(block),15000,'dig');
     return;
@@ -512,6 +594,7 @@ function isProtectedBlock(block) {
     const q=block.position,h=autopilot.home;
     if(q.x>=h.x-3&&q.x<=h.x+1&&q.z>=h.z&&q.z<=h.z+8&&q.y>=h.y-4&&q.y<=h.y+3) return true;
   }
+  if(block?.position&&keptStairs.has(scaffoldKey(block.position.x,block.position.y,block.position.z))) return true;
   return !block || PROTECTED_BLOCKS.has(block.name) || block.name.endsWith('_planks') || block.name.endsWith('_bed') || block.name.endsWith('_door') || block.name.endsWith('shulker_box');
 }
 // 頭が突っかかって動けないとき: 上を見て、頭上(y+2)と周囲の葉(y+1)を壊す
@@ -546,13 +629,11 @@ async function clearHeadObstacles(reason='stuck',token=null) {
   if(dug.length) console.log('clearHead dug',JSON.stringify(dug));
   return dug;
 }
+// 経路探索にかける時間。1コマ(50ミリ秒)のうち perTick ミリ秒だけ考え、合計 total ミリ秒で諦める
+function limitThinking(total=3000,perTick=12){ bot.pathfinder.thinkTimeout=total; bot.pathfinder.tickTimeout=perTick; }
 async function gotoPos(x,y,z,range=1,timeoutMs=45000,token=null) {
   throwIfCancelled(token);
-  const movements=getMovements();
-  movements.allowSprinting=!cfg.idleOnly&&bot.food>6;
-  movements.maxDropDown=cfg.chunkDig?1:3;
-  movements.canOpenDoors=!cfg.idleOnly;
-  bot.pathfinder.setMovements(movements);
+  setupMovements(); limitThinking();
   const goalPos=new Vec3(x,y,z);
   const startY=bot.entity.position.y;
   const deadline=Date.now()+timeoutMs;
@@ -560,38 +641,37 @@ async function gotoPos(x,y,z,range=1,timeoutMs=45000,token=null) {
   for(let attempt=0;attempt<4;attempt++) {
     const remain=deadline-Date.now();
     if(remain<=0) break;
-    let stuck=false, fell=false;
+    let stuck=false, fell=false, timer=null;
     let lastPos=bot.entity.position.clone();
     let lastMoveAt=Date.now();
     const watcher=setInterval(()=>{
-      if(token&&token.cancelled){ try{bot.pathfinder.stop();}catch(_){} return; }
+      if(token&&token.cancelled){ haltPath(); return; }
       const p=bot.entity.position;
-      if(cfg.chunkDig&&y>=startY-2&&p.y<Math.min(startY,y)-3.5){ fell=true; try{bot.pathfinder.stop();}catch(_){} return; }
-      if(Math.hypot(p.x-lastPos.x,p.z-lastPos.z)>0.35) { lastPos=p.clone(); lastMoveAt=Date.now(); return; }
-      if(Date.now()-lastMoveAt>4000 && p.distanceTo(goalPos)>range+0.5) {
-        stuck=true;
-        try{bot.pathfinder.stop();}catch(_){}
-      }
+      if(cfg.chunkDig&&y>=startY-2&&p.y<Math.min(startY,y)-3.5){ fell=true; haltPath(); return; }
+      // はしごでは縦にしか動かないので、高さの変化も「動いた」に数える
+      if(p.distanceTo(lastPos)>0.35) { lastPos=p.clone(); lastMoveAt=Date.now(); return; }
+      if(Date.now()-lastMoveAt>4000 && p.distanceTo(goalPos)>range+0.5) { stuck=true; haltPath(); }
     },500);
     try {
       await Promise.race([
         bot.pathfinder.goto(new goals.GoalNear(x,y,z,range)),
-        new Promise((_,rej)=>setTimeout(()=>{try{bot.pathfinder.stop()}catch(_){} rej(new Error('goto timeout'));},remain)),
+        new Promise((_,rej)=>{ timer=setTimeout(()=>{ haltPath(); rej(new Error('goto timeout')); },remain); }),
       ]);
-      clearInterval(watcher);
       throwIfCancelled(token);
       if(fell) throw new Error("goto fall guard: y "+bot.entity.position.y.toFixed(1)+" goalY "+y);
       if(bot.entity.position.distanceTo(goalPos)>range+1.5) throw new Error('goto no progress: dist '+bot.entity.position.distanceTo(goalPos).toFixed(1)+' > range '+range);
       return {position:bot.entity.position};
     } catch(e) {
-      clearInterval(watcher);
       throwIfCancelled(token);
-      lastError=e;
-      if(!stuck || cfg.idleOnly) throw e;
+      lastError=fell?new Error('goto fall guard: y '+bot.entity.position.y.toFixed(1)+' goalY '+y):stuck?new Error('goto stuck: no movement for 4s'):e;
+      if(!stuck || cfg.idleOnly) throw lastError;
       console.log('goto stuck, clearing head obstacles at',bot.entity.position);
       clearControls();
       const dug=await clearHeadObstacles('goto-stuck',token);
-      if(!dug.length) throw e;
+      if(!dug.length) throw lastError;
+    } finally {
+      // 消し忘れると、この移動が終わったあとで次の無関係な移動を止めてしまう
+      clearInterval(watcher); clearTimeout(timer);
     }
   }
   throw lastError || new Error('goto timeout');
@@ -1216,7 +1296,11 @@ function handleIdleWake() {
   apAction('idle-sleep-return',`return to ${ret.x},${ret.y},${ret.z}`);
 }
 
-// ===== Minecraft chat natural-language commands (everyone may instruct) =====
+// ===== Minecraft chat natural-language commands =====
+// 「!」の指示を出せるのは agent.env の MC_CHAT_ALLOW に名前がある人だけ。空なら誰の指示も受けない。
+const CHAT_ALLOW=new Set(String(process.env.MC_CHAT_ALLOW||'').split(/[,\s]+/).map(n=>n.toLowerCase()).filter(Boolean));
+if(cfg.idleOnly) console.log(CHAT_ALLOW.size?`chat commands allowed for: ${[...CHAT_ALLOW].join(', ')}`:'WARNING: MC_CHAT_ALLOW is empty; every "!" chat command will be refused');
+const chatRefusedAt=new Map();
 const chatReplyAt=new Map();
 const chatCommandAt=new Map();
 const pendingChatConfirm=new Map();
@@ -1306,10 +1390,12 @@ function parseChatIntent(rawMessage,username,channel='chat',commandPrefix=false)
     if(/チェスト/.test(compact)&&/(入れなくていい|回収しなくていい|しまわなくていい|入れないで|回収しないで)/.test(compact)) return {intent:'no_chest',args:{},addressed:true,requestLike:true,fast:true};
     if(/(露天掘り|チャンク掘り|掘削)/.test(compact)&&/(止めて|停止|やめて|中断)/.test(compact)) return {intent:'dig_stop',args:{},addressed:true,requestLike:true,fast:true};
     if(!hasCoord&&(((/(露天掘り|チャンク掘り|掘削)/.test(compact)&&/(続けて|再開|開始|お願い)/.test(compact))||/(掘り続けて|掘削続けて)/.test(compact)))) return {intent:'dig_continue',args:{},addressed:true,requestLike:true,fast:true};
-    if(/(水流エレベーター|水流|はしご|梯子)/.test(compact)&&/(使って|登って|登て|上がって|移動|お願い|来て|きて)/.test(compact)) return {intent:'vertical_recovery',args:{},addressed:true,requestLike:true,fast:true};
-    if(/(こっちきて|こっち来て|ここきて|ここ来て|kite|きて|来て)/.test(compact)&&/(エレベータ|水流|はしご|梯子)/.test(compact)) return {intent:'come_elevator',args:{},addressed:true,requestLike:true,fast:true};
-    if(/^(こっちきて|こっち来て|ここきて|ここ来て|kite|きて)$/.test(compact)) return {intent:'come',args:{},addressed:true,requestLike:true,fast:true};
-    if(/(上に来て|上にきて|上がってきて|上がって来て|登ってきて|登って来て)/.test(compact)) return {intent:'vertical_recovery',args:{},addressed:true,requestLike:true,fast:true};
+    if(/階段/.test(compact)&&/(掘って|作って|つくって|つなげて|つないで|繋げて|繋いで)/.test(compact)) return {intent:'dig_stairs',args:{},addressed:true,requestLike:true,fast:true};
+    const by=/(はしご|梯子)/.test(compact)?'ladder':'water';
+    if(/(こっち|ここ|こちら)(に|へ)?(きて|来て)/.test(compact)&&/(エレベータ|水流|はしご|梯子)/.test(compact)) return {intent:'come_elevator',args:{by},addressed:true,requestLike:true,fast:true};
+    if(/(エレベータ|水流|はしご|梯子)/.test(compact)&&/(使って|登って|登て|上がって|移動|お願い|来て|きて)/.test(compact)) return {intent:'vertical_recovery',args:{by},addressed:true,requestLike:true,fast:true};
+    if(/^((こっち|ここ|こちら)(に|へ)?(きて|来て)|kite|きて|来て|戻ってきて|戻って来て)(ください)?$/.test(compact)) return {intent:'come',args:{},addressed:true,requestLike:true,fast:true};
+    if(/(上に来て|上にきて|上がってきて|上がって来て|登ってきて|登って来て)/.test(compact)) return {intent:'vertical_recovery',args:{by},addressed:true,requestLike:true,fast:true};
     if(/(死なない|落ちても大丈夫|落下しても大丈夫|そのまま落ちて)/.test(compact)) return {intent:'fall_ok',args:{},addressed:true,requestLike:true,fast:true};
     if(/(進捗|どこまで掘|掘削状況|あと何|残り)/.test(compact)) return {intent:'dig_status',args:{},addressed:true,requestLike:true,fast:true};
   }
@@ -1391,18 +1477,65 @@ function chatInventoryText() {
   const parts=Object.entries(agg).map(([n,c])=>`${n}×${c}`);
   return parts.length ? ('持ち物: '+parts.join('、')).slice(0,220) : '持ち物はありません';
 }
+// チャットの指示が最優先。掘削を止め、再開の指示があるまで自動でも始めない。掘っていたら true
+function holdDigging(reason) {
+  if(!cfg.chunkDig) return false;
+  autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:false};
+  const dig=autopilot.skills?.find(x=>x.name==='chunk_dig'&&x.status==='running'); if(!dig) return false;
+  try{ cancelSkill(dig.id,reason); }catch(_){} recordOpt('chatCancelsDig'); return true;
+}
+function resumeDigging() {
+  autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:true}; saveAutopilotState();
+  if(autopilot.skills.some(x=>x.name==='chunk_dig'&&x.status==='running')) return;
+  autopilot.goal={type:'idle'}; clearControls(); haltPath(); // 移動や「ついてきて」の途中なら、やめて掘削に戻る
+  chunkDigAutoTick(true);
+}
 function stopChatMovement() {
-  const dig=autopilot.skills?.find(x=>x.name==='chunk_dig'&&x.status==='running');
-  if(dig){ autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:false}; try{ cancelSkill(dig.id,'chat stop'); }catch(_){} recordOpt('chatStopCancelsDig'); }
+  holdDigging('chat stop');
+  if(autopilot.chatMove){ autopilot.chatMove.cancelled=true; autopilot.chatMove.reason='chat stop'; }
   autopilot.goal={type:'idle'}; autopilot.currentTaskId=null; autopilot.tasks=[];
   autopilot.exploreTarget=null; autopilot.exploreUntil=0; autopilot.pathKey='';
-  clearControls(); try{bot.pathfinder.stop();}catch(_){}
+  clearControls(); haltPath();
   apAction('idle-only','standing still');
+}
+// チャットから始めた昇降。動いている間は待機処理に操作を消されず、「止まって」や次の指示で中断できる
+async function cancelChatMove(reason) {
+  const token=autopilot.chatMove; if(!token) return;
+  token.cancelled=true; token.reason=reason;
+  for(let i=0;i<40&&autopilot.chatMove===token;i++) await new Promise(r=>setTimeout(r,50));
+}
+async function runChatMove(body) {
+  await cancelChatMove('new chat order');
+  const token={cancelled:false,reason:null}; autopilot.chatMove=token;
+  autopilot.goal={type:'idle'}; clearControls(); haltPath();
+  try { return await body(token); }
+  finally { if(autopilot.chatMove===token) autopilot.chatMove=null; clearControls(); haltPath(); }
+}
+// 上へ行く。頼まれた方法から順に試し、足場に立てた時だけ、使えた方法の名前を返す
+async function climbUp(token,by) {
+  const water=['水流エレベーター',()=>takeLift(null,token)], ladder=['はしご',()=>chunkDigLadderClimb(token)];
+  const stairs=['階段',async()=>{
+    const st=chunkDigLoadState(), path=st&&planSurfaceStairs(chunkDigBox(st),st.stairs||[],chunkDigLevel(st)), top=path?.at(-1);
+    return {ok:!!top&&path.every(c=>canStand(c.x,c.y,c.z))&&await travelTo({x:top.x+0.5,y:top.y,z:top.z+0.5},0.8,token)};
+  }];
+  for(const [name,climb] of by==='ladder'?[ladder,water,stairs]:[water,ladder,stairs]) {
+    const r=await climb().catch(e=>{ throwIfCancelled(token); return {ok:false,error:String(e.message||e)}; });
+    if(r.ok) return name;
+  }
+  return null;
 }
 async function handleChatCommand(channel,username,message) {
   const receivedAt=Date.now();
   if(!cfg.idleOnly || username===bot.username) return;
   const rawMessage=String(message||'').trim();
+  if(rawMessage.startsWith('!') && !CHAT_ALLOW.has(String(username).toLowerCase())) {
+    chatLog(channel,username,message,{intent:null,reason:'not-allowed',receivedAt});
+    if(receivedAt-(chatRefusedAt.get(username)||0)>60000) {
+      chatRefusedAt.set(username,receivedAt);
+      chatReply('whisper',username,CHAT_ALLOW.size?'「!」の指示は、許可された人だけが使えます':'「!」の指示は、設定 MC_CHAT_ALLOW に名前がある人だけが使えます',{kind:'refused'});
+    }
+    return;
+  }
   if(rawMessage.startsWith('!')) {
     const dupKey=[channel,username,rawMessage.toLowerCase().replace(/[\s　]+/g,'').replace(/[。．.!！?？、,，]/g,'')].join('\u0000');
     if(receivedAt-(chatCommandAt.get(dupKey)||0)<3000) {
@@ -1451,6 +1584,8 @@ async function handleChatCommand(channel,username,message) {
     return;
   }
   try {
+    // 前の昇降などを止めてから、新しい指示に移る（状態を答えるだけの時は続ける）
+    if(!['help','status','inventory','dig_status','no_scaffold','exit'].includes(parsed.intent)) await cancelChatMove('new chat order');
     switch(parsed.intent) {
       case 'dig_spec_legacy': {
         autopilot.digSpec={time:new Date().toISOString(),channel,username,raw:parsed.args.raw,triples:parsed.args.triples};
@@ -1475,88 +1610,67 @@ async function handleChatCommand(channel,username,message) {
       case 'dig_continue': {
         if(parsed.intent==='no_chest') {
           try{ fs.writeFileSync('no_chest.flag',''); }catch(_){}
-          autopilot.memory={...(autopilot.memory||{}),chunkDigNoChest:true,chunkDigAuto:true};
-        } else {
-          autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:true};
+          autopilot.memory={...(autopilot.memory||{}),chunkDigNoChest:true};
         }
-        saveAutopilotState();
-        chunkDigAutoLastStartAt=0;
-        const running=autopilot.skills.some(x=>x.name==='chunk_dig'&&x.status==='running');
-        if(!running) { try{ chunkDigAutoTick(); }catch(e){ console.log('chat dig continue tick fail',String(e.message||e)); } }
+        resumeDigging();
         await chatReply(channel,username,parsed.intent==='no_chest'?'了解しました。チェストへは入れず、露天掘りを続けます。':'了解しました。露天掘りを続けます。',{priority:true,kind:'result',receivedAt});
         return;
       }
       case 'dig_stop': {
-        autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:false};
-        saveAutopilotState();
-        const running=autopilot.skills.find(x=>x.name==='chunk_dig'&&x.status==='running');
-        if(running) cancelSkill(running.id,'chat dig stop');
-        stopChatMovement();
+        stopChatMovement(); saveAutopilotState();
         await chatReply(channel,username,'了解しました。掘削を止めて待機します。',{priority:true,kind:'result',receivedAt});
         return;
       }
       case 'dig_status': {
         const st=chunkDigLoadState();
-        const txt=st?`露天掘り y=${st.yTop}〜${st.yBottom}層 ${st.nextIndex}/1024（掘削${st.dug}・スキップ${st.skipped}）現在(${Math.round(bot.entity.position.x)},${Math.round(bot.entity.position.y)},${Math.round(bot.entity.position.z)}) HP${bot.health} 空腹${bot.food}`:'露天掘りの状態がありません';
+        const txt=st?`露天掘り y=${st.yTop}〜${st.yBottom}層 ${st.nextIndex}/${openPitSize(st)}（掘削${st.dug}・掘り残し${st.skipped}）現在(${Math.round(bot.entity.position.x)},${Math.round(bot.entity.position.y)},${Math.round(bot.entity.position.z)}) HP${bot.health} 空腹${bot.food}`:'露天掘りの状態がありません';
         await chatReply(channel,username,txt,{priority:true,kind:'result',receivedAt});
         return;
       }
       case 'fall_ok': {
         await chatReply(channel,username,'了解しました。落下しても大丈夫とのことなので、そのまま作業を続けます。HPは確認しながら進めます。',{priority:true,kind:'result',receivedAt});
-        const running=autopilot.skills.some(x=>x.name==='chunk_dig'&&x.status==='running');
-        if(!running&&autopilot.memory?.chunkDigAuto!==false){ chunkDigAutoLastStartAt=0; try{ chunkDigAutoTick(); }catch(_){} }
+        if(autopilot.memory?.chunkDigAuto!==false) resumeDigging();
         return;
       }
       case 'come_elevator': {
-        const entity=bot.players[username]?.entity;
+        const entity=bot.players[username]?.entity, held=holdDigging('chat come_elevator');
         if(entity?.position){
-          const dig=autopilot.skills.find(x=>x.name==='chunk_dig'&&x.status==='running');
-          if(dig){ autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:false}; cancelSkill(dig.id,'chat come_elevator'); }
-          autopilot.goal={type:'goto',x:entity.position.x,y:entity.position.y,z:entity.position.z,range:2,notify:{channel,username},deadline:Date.now()+300000,lastMoveAt:Date.now(),lastPos:bot.entity.position.clone()};
+          autopilot.goal={type:'goto',x:entity.position.x,y:entity.position.y,z:entity.position.z,range:2,notify:{channel,username,held},deadline:Date.now()+300000,lastMoveAt:Date.now(),lastPos:bot.entity.position.clone()};
           autopilot.currentTaskId=null; autopilot.tasks=[]; autopilot.pathKey='';
           await chatReply(channel,username,'了解しました。あなたの位置へ向かいます。足場は置きません。',{priority:true,kind:'result',receivedAt});
           return;
         }
         await chatReply(channel,username,'あなたの位置が見えません。水流エレベーターで上へ行きます。',{priority:true,kind:'result',receivedAt});
-        const dig2=autopilot.skills.find(x=>x.name==='chunk_dig'&&x.status==='running');
-        if(dig2){ autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:false}; cancelSkill(dig2.id,'chat come_elevator'); await new Promise(r=>setTimeout(r,800)); }
-        const wr=await waterVerticalMove(64,null).catch(e=>({ok:false,error:String(e.message||e)}));
-        await chatReply(channel,username,wr.ok?'水流エレベーターで上まで来ました。':'水流エレベーターだけでは上まで届きませんでした。座標を!付きで教えてください。',{priority:true,kind:'result',receivedAt});
+        if(held) await new Promise(r=>setTimeout(r,300));
+        const up=await runChatMove(token=>climbUp(token,parsed.args.by));
+        await chatReply(channel,username,up?`${up}で上まで来ました。`:'上まで行ける水流エレベーター・はしご・階段が見つかりませんでした。座標を!付きで教えてください。',{priority:true,kind:'result',receivedAt});
         return;
       }
       case 'vertical_recovery': {
-        const runningDig=autopilot.skills.find(x=>x.name==='chunk_dig'&&x.status==='running');
-        if(runningDig) {
-          // Actually interrupt digging, go up, then resume digging.
-          await chatReply(channel,username,'了解しました。掘削を止めて水流エレベーター・はしごで上へ行きます。終わったら掘削を再開します。',{priority:true,kind:'result',receivedAt});
-          cancelSkill(runningDig.id,'chat vertical_recovery');
-          await new Promise(r=>setTimeout(r,800));
-          const st0=chunkDigLoadState();
-          const ty=st0?st0.yTop+1:64;
-          let ok2=bot.entity.position.y>=ty-1;
-          if(!ok2){ const lad=await chunkDigLadderClimb(null,ty).catch(()=>({ok:false})); ok2=!!lad.ok||bot.entity.position.y>=ty-1; }
-          if(!ok2){ const wr2=await waterVerticalMove(Math.max(ty,64),null).catch(e=>({ok:false,error:String(e.message||e)})); ok2=!!wr2.ok||bot.entity.position.y>=ty-1; }
-          await chatReply(channel,username,ok2?'上へ移動しました。掘削を再開します。':'水流・はしご・既存地形だけでは上がれませんでした。掘削を再開します。',{priority:true,kind:'result',receivedAt});
-          autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:true}; saveAutopilotState();
-          chunkDigAutoLastStartAt=0; try{ chunkDigAutoTick(); }catch(_){}
-          return;
+        // 掘削中なら止めて上へ行き、終わったら再開する
+        const how=parsed.args.by==='ladder'?'はしご':'水流エレベーター', held=holdDigging('chat vertical_recovery');
+        if(held) {
+          await chatReply(channel,username,`了解しました。掘削を止めて${how}で上へ行きます。終わったら掘削を再開します。`,{priority:true,kind:'result',receivedAt});
+          await new Promise(r=>setTimeout(r,300));
         }
+        const climbed=await runChatMove(token=>climbUp(token,parsed.args.by));
+        await chatReply(channel,username,(climbed?`${climbed}で上まで来ました。`:'上まで行ける水流エレベーター・はしご・階段が見つかりませんでした。')+(held?'掘削を再開します。':''),{priority:true,kind:'result',receivedAt});
+        if(held) resumeDigging();
+        return;
+      }
+      case 'dig_stairs': {
         const st=chunkDigLoadState();
-        const targetY=st?(bot.entity.position.y<st.yBottom+1?st.yBottom+1:st.yTop+1):bot.entity.position.y;
-        let ok=Math.abs(bot.entity.position.y-targetY)<=1.5;
-        if(!ok&&bot.entity.position.y<targetY-1) {
-          const ladder=await chunkDigLadderClimb(null,targetY).catch(e=>({ok:false,error:String(e.message||e)}));
-          ok=!!ladder.ok||bot.entity.position.y>=targetY-1;
-          if(!ok) { const wr=await waterVerticalMove(targetY,null).catch(e=>({ok:false,error:String(e.message||e)})); ok=!!wr.ok||bot.entity.position.y>=targetY-1; }
-        } else if(!ok&&bot.entity.position.y>targetY+1) {
-          const wr=await waterVerticalMove(targetY,null).catch(e=>({ok:false,error:String(e.message||e)}));
-          ok=!!wr.ok||Math.abs(bot.entity.position.y-targetY)<=2.5;
-        }
-        await chatReply(channel,username,ok?'水流エレベーター・はしご・既存地形で移動しました。':'水流エレベーター・はしご・既存地形だけでは届きませんでした。足場は置きません。',{priority:true,kind:'result',receivedAt});
+        if(!st) { await chatReply(channel,username,'掘削の記録がないので、階段を作る場所が分かりません'); return; }
+        const held=holdDigging('chat dig_stairs');
+        await chatReply(channel,username,'穴の外側の壁を削って、地上までの階段を作ります。'+(held?'終わったら掘削を再開します。':''),{priority:true,kind:'result',receivedAt});
+        if(held) await new Promise(r=>setTimeout(r,300));
+        const error=await runChatMove(token=>buildSurfaceStairs(token,chunkDigBox(st),st.stairs||[],chunkDigLevel(st)).then(()=>null,e=>{ throwIfCancelled(token); return String(e.message||e); }));
+        await chatReply(channel,username,(error?`階段を作れませんでした: ${error}。`:'地上までの階段ができました。')+(held?'掘削を再開します。':''),{priority:true,kind:'result',receivedAt});
+        if(held) resumeDigging();
         return;
       }
       case 'help':
-        await chatReply(channel,username,'指示は文頭に半角!を付けてください。例: !状態教えて / !こっち来て / !止まって / !x=-176 y=66 z=254へ行って');
+        await chatReply(channel,username,'指示は文頭に半角!を付けてください。例: !状態教えて / !こっち来て / !止まって / !掘削を続けて / !階段を掘って / !x=-176 y=66 z=254へ行って');
         return;
       case 'status': await chatReply(channel,username,chatStatusText()); return;
       case 'inventory': await chatReply(channel,username,chatInventoryText()); return;
@@ -1601,11 +1715,11 @@ async function handleChatCommand(channel,username,message) {
       case 'come':
       case 'follow': {
         if(autopilot.idleSleepBusy || autopilot.idlePoppyBusy || autopilot.idleEating || autopilot.chatActionBusy) { await chatReply(channel,username,'今は別の処理中です。終わってから指示してください'); return; }
-        const digRun=autopilot.skills.find(x=>x.name==='chunk_dig'&&x.status==='running');
-        if(digRun){ autopilot.memory={...(autopilot.memory||{}),chunkDigAuto:false}; cancelSkill(digRun.id,'chat move'); recordOpt('chatMoveCancelsDig'); }
+        const held=holdDigging('chat move');
         autopilot.manualWakeUntil=Date.now()+300000;
         if(parsed.intent==='follow') {
           const target=parsed.args.target||username;
+          followedEntity=null;
           autopilot.goal={type:'follow',username:target,notify:{channel,username},lostNotifiedAt:0};
           autopilot.currentTaskId=null; autopilot.tasks=[]; autopilot.pathKey='';
           await chatReply(channel,username,`${target}について行きます`);
@@ -1617,13 +1731,14 @@ async function handleChatCommand(channel,username,message) {
           if(!entity?.position) { await chatReply(channel,username,'あなたの位置が見えません。近くで指示してください'); return; }
           dest={x:entity.position.x,y:entity.position.y,z:entity.position.z};
         } else dest=parsed.args;
-        autopilot.goal={type:'goto',x:dest.x,y:dest.y,z:dest.z,range:parsed.intent==='come'?2:0.75,notify:{channel,username},deadline:Date.now()+300000,lastMoveAt:Date.now(),lastPos:bot.entity.position.clone()};
+        autopilot.goal={type:'goto',x:dest.x,y:dest.y,z:dest.z,range:parsed.intent==='come'?2:0.75,notify:{channel,username,held},deadline:Date.now()+300000,lastMoveAt:Date.now(),lastPos:bot.entity.position.clone()};
         autopilot.currentTaskId=null; autopilot.tasks=[]; autopilot.pathKey='';
         await chatReply(channel,username,`座標(${Math.round(dest.x)},${Math.round(dest.y)},${Math.round(dest.z)})へ移動します`);
         return;
       }
     }
   } catch(e) {
+    if(/^cancelled/.test(String(e.message||e))) return; // 新しい指示で中断した
     console.log('minecraft-chat-command-failed',JSON.stringify({channel,username,message,intent:parsed.intent,error:String(e.message||e)}));
     await chatReply(channel,username,'実行できませんでした: '+String(e.message||e).slice(0,80));
   }
@@ -2300,27 +2415,35 @@ function runExecutionSelfTests(){
   return {ok:tests.every(t=>t.ok),tests};
 }
 
+// 足場のブロックから次の床のブロックまでの段数。4で「3マス降下」（無傷の上限）になり、1だとまっすぐには1段も降りられない
+const SAFE_DROP=4;
 let cachedMovements=null;
 function getMovements(){
   if(cachedMovements) return cachedMovements;
   const movements=new Movements(bot);
-  movements.canDig=false; movements.allowParkour=false; movements.allowSprinting=!cfg.idleOnly;
-  movements.maxDropDown=cfg.chunkDig?1:3; movements.digCost=1000; movements.placeCost=1000;
+  movements.canDig=false; movements.allowParkour=false; movements.allowSprinting=true;
+  movements.maxDropDown=cfg.chunkDig?SAFE_DROP:3; movements.digCost=1000; movements.placeCost=1000;
   movements.liquidCost=50; movements.entityCost=10; movements.canOpenDoors=!cfg.idleOnly;
   for(const n of ['lava','fire','cobweb','sweet_berry_bush']) if(bot.registry.blocksByName[n]) movements.blocksToAvoid.add(bot.registry.blocksByName[n].id);
   for(const b of Object.values(bot.registry.blocksByName)) if(b.name.endsWith('_leaves')||b.name.endsWith('_log')) movements.blocksCantBreak.add(b.id);
   if(typeof autopilot!=='undefined' && autopilot.blacklist) movements.exclusionAreasStep.push((block)=>{ if(!block?.position) return 0; const bp=bot.entity.position; if(Math.hypot(block.position.x-bp.x,block.position.z-bp.z)<=2) return 0; return autopilot.blacklist.some(c=>Date.now()<c.until&&Math.abs(block.position.x-c.x)<=1&&Math.abs(block.position.z-c.z)<=1)?20:0; });
-  movements.scaffoldingBlocks=[];
+  movements.scafoldingBlocks=[]; // ライブラリ側のつづり（fが1つ）。以前は別名に入れていて効いていなかった
+  if(cfg.chunkDig) movements.infiniteLiquidDropdownDistance=false; // 水をめがけて高い所から飛び降りる経路を使わない
   cachedMovements=movements;
   return movements;
 }
 function setupMovements(){
   const movements=getMovements();
-  movements.allowSprinting=!cfg.idleOnly;
-  movements.maxDropDown=cfg.chunkDig?1:3;
+  movements.allowSprinting=canSprint();
+  movements.maxDropDown=cfg.chunkDig?SAFE_DROP:3;
   movements.canOpenDoors=!cfg.idleOnly;
   bot.pathfinder.setMovements(movements);
 }
+function canSprint(){ return bot.food===undefined||bot.food>6; } // 空腹6以下ではゲームの決まりで走れない
+bot.once('spawn',()=>{
+  // 既定値は1回5秒・1コマ40ミリ秒まで考え込み、行けない場所を指定されるだけでCPU1コアを使い切る
+  limitThinking();
+});
 // ===== Ground / fall check + A* planning on costmap =====
 function groundYAt(x,z,fromY){
   for(let y=Math.floor(fromY)+2;y>=Math.floor(fromY)-12;y--){
@@ -2536,6 +2659,74 @@ function pathTo(target,range=1,force=false){
   try{ bot.pathfinder.setGoal(new goals.GoalNear(target.x,target.y,target.z,range),false); }
   catch(e){ console.log('autopilot path error',String(e.message||e)); }
 }
+// ===== 行って・来て・ついてきて =====
+// 操縦は経路探索だけが行う。以前は目的地の6マス手前から directMoveToward も同時に動き、
+// 出発時の古い経路を見て逆向きに押し合うので、必ず手前で足踏みしていた。
+let pathStatus='idle'; // searching → partial → success / noPath / timeout → reached
+let pathDeadEnd=false; // 探しても1歩も近づけなかった
+bot.once('spawn',()=>{
+  bot.on('goal_updated',g=>{ pathStatus=g?'searching':'idle'; });
+  bot.on('path_update',r=>{ pathStatus=r.status; pathDeadEnd=['noPath','timeout'].includes(r.status)&&r.path.length<=1; });
+  bot.on('goal_reached',()=>{ pathStatus='reached'; if(autopilot.goal?.drive) autopilot.goal.drive.reached=true; });
+});
+function blockCenter(v){ return Number.isInteger(v)?v+0.5:v; } // 整数の座標は「そのマス」の意味なので真ん中を目指す
+function driveKey(target,range){ return [target.x,target.y,target.z,range].join(','); }
+// 目的地へ向かわせ続ける。道が見つからない時は間を空けて探し直し、続けて進めなかった回数を返す
+function driveTo(goal,target,range){
+  const key=driveKey(target,range), p=bot.entity.position, now=Date.now();
+  let d=goal.drive;
+  if(!d||d.key!==key) d=goal.drive={key,failures:0,from:p.clone(),endedAt:0,anchor:p.clone(),anchorAt:now,reached:false};
+  else {
+    if(p.distanceTo(d.anchor)>0.5){ d.anchor=p.clone(); d.anchorAt=now; }
+    const busy=bot.pathfinder.goal&&(bot.pathfinder.isMoving()||pathStatus==='searching'||pathStatus==='partial');
+    if(busy&&now-d.anchorAt<bot.pathfinder.thinkTimeout+5000){ d.endedAt=0; return d.failures; }
+    d.endedAt=d.endedAt||now;
+    if(!busy&&now-d.endedAt<300+700*d.failures) return d.failures;
+    // これ以上近づけない時は、もう一度だけ長めに探して終わりにする（quick ならすぐ終わる）。何度探しても答えは同じ
+    if(pathDeadEnd&&(d.long||goal.quick)) d.failures+=3; else d.failures=p.distanceTo(d.from)<1?d.failures+1:0;
+    d.long=pathDeadEnd;
+  }
+  Object.assign(d,{from:p.clone(),endedAt:0,anchor:p.clone(),anchorAt:now,reached:false});
+  setupMovements(); recordOpt('pathReplan'); autopilot.replanCount++;
+  if(d.long) limitThinking(8000,20); else limitThinking();
+  bot.pathfinder.setGoal(new goals.GoalNear(target.x,target.y,target.z,range));
+  return d.failures;
+}
+// 歩いて行けない高さなら、水流エレベーターの乗り口に寄って、乗って、続きを歩く。諦めた時だけ false
+function advanceGoto(goal,dest,range){
+  const p=bot.entity.position;
+  if(goal.ride){
+    const state=rideStep(goal.ride);
+    if(state==='riding'){ apAction('idle-water-ride',`y ${p.y.toFixed(1)} -> ${goal.ride.exit.y}`); return true; }
+    if(state==='failed') goal.liftsTried=(goal.liftsTried||0)+1;
+    goal.ride=null; goal.drive=null; clearControls();
+  }
+  if(goal.via){
+    const e=goal.via.entry;
+    if(!e||Math.hypot(p.x-e.x,p.z-e.z)<0.6&&Math.abs(p.y-e.y)<0.6){ goal.ride=newRide(goal.via); goal.via=null; return true; }
+    if(driveTo(goal,e,0.5)>=2){ goal.liftsTried=(goal.liftsTried||0)+1; goal.via=null; goal.drive=null; }
+    apAction('idle-goto-lift',`to water column entry ${e.x},${e.y},${e.z}`);
+    return true;
+  }
+  const failures=driveTo(goal,dest,range), tried=goal.liftsTried||0;
+  if((failures>=1||pathStatus==='noPath'||pathStatus==='timeout')&&tried<3&&Math.abs(goal.y-p.y)>2){
+    const lift=findLifts(goal.y,dest)[tried];
+    if(lift){ haltPath(); goal.drive=null; goal.via=lift; return true; }
+    goal.liftsTried=3;
+  }
+  return failures<3;
+}
+let followedEntity=null;
+function followTo(target){
+  getMovements().allowSprinting=canSprint();
+  if(followedEntity===target&&bot.pathfinder.goal) return;
+  followedEntity=target; setupMovements(); recordOpt('pathReplan'); autopilot.replanCount++;
+  bot.pathfinder.setGoal(new goals.GoalFollow(target,2),true);
+}
+function releaseWhenIdle(){
+  if(bot.pathfinder.goal) haltPath();
+  if(['forward','back','left','right','jump','sprint','sneak'].some(c=>bot.getControlState(c))) clearControls();
+}
 function nearestEntity(pred){
   return Object.values(bot.entities||{}).filter(e=>e&&e.position&&e!==bot.entity&&pred(e))
     .sort((a,b)=>a.position.distanceTo(bot.entity.position)-b.position.distanceTo(bot.entity.position))[0]||null;
@@ -2553,7 +2744,7 @@ async function autopilotTick(){
     if(cfg.idleOnly){
       if(autopilot.manualBusy>0||Date.now()<(autopilot.manualHoldUntil||0)){ apAction('manual','paused for manual command'); return; }
       if(bot.isSleeping){ clearControls(); try{bot.pathfinder.stop();}catch(_){} apAction('idle-sleeping','sleeping in nearby bed'); return; }
-      if(autopilot.idleSleepBusy || autopilot.idlePoppyBusy || autopilot.idleEating || autopilot.chatActionBusy) return;
+      if(autopilot.idleSleepBusy || autopilot.idlePoppyBusy || autopilot.idleEating || autopilot.chatActionBusy || autopilot.chatMove) return;
       if(cfg.chunkDig && autopilot.skills.some(sk=>sk.name==="chunk_dig"&&sk.status==="running")){ apAction("chunk-dig","async chunk_dig running; idle tick must not clear controls"); return; }
       if(cfg.idleSleep && autopilot.spawnedAt && Date.now()-autopilot.spawnedAt>5000 && isIdleSleepTime() && Date.now()>=(autopilot.manualWakeUntil||0) && Date.now()-(autopilot.lastIdleSleepAt||0)>=cfg.idleSleepRetryMs){
         apAction('idle-sleep','night; checking nearby bed');
@@ -2563,100 +2754,30 @@ async function autopilotTick(){
       const goal=autopilot.goal||{type:'idle'};
     if(['hunt','goto'].includes(goal.type)&&isInsideHouse()&&!autopilot.houseExitBusy&&Date.now()-(autopilot.houseExitAt||0)>10000){ autopilot.houseExitBusy=true; autopilot.houseExitAt=Date.now(); autopilot.manualBusy++; exitHouseIfInside(null).catch(e=>console.log('house exit fail',String(e.message||e))).finally(()=>{autopilot.houseExitBusy=false; autopilot.manualBusy=Math.max(0,autopilot.manualBusy-1);}); apAction('house-exit','leaving house for outdoor goal'); return; }
       if(goal.type==='goto' && goal.x!==undefined){
-        const dist=Math.hypot(p.x-goal.x,p.z-goal.z);
+        const dest={x:blockCenter(goal.x),y:goal.y,z:blockCenter(goal.z)};
+        const dist=Math.hypot(p.x-dest.x,p.z-dest.z);
         const range=goal.range??0.75;
-        if(dist<=range && Math.abs(p.y-goal.y)<1.5){
-          clearControls(); try{bot.pathfinder.stop();}catch(_){}
+        const reached=goal.drive?.reached&&goal.drive.key===driveKey(dest,range)&&dist<=range+1.5;
+        if((dist<=range||reached) && Math.abs(p.y-goal.y)<1.5 && !goal.ride){
+          clearControls(); haltPath();
           const cur=autopilot.tasks.find(t=>t.id===autopilot.currentTaskId);
           if(cur) finishExecutionTask(cur,'completed','arrived',{select:false,scheduleRetry:false});
           autopilot.currentTaskId=null; autopilot.goal={type:'idle'};
           autopilot.exploreTarget=null; autopilot.exploreUntil=0; autopilot.history=[];
           apAction('idle-only','arrived; standing still');
           apEvent('idle-only-arrived',`${goal.x},${goal.y},${goal.z}`);
-          if(goal.notify) chatReply(goal.notify.channel,goal.notify.username,'到着しました。その場で待機します');
+          if(goal.notify) chatReply(goal.notify.channel,goal.notify.username,'到着しました。その場で待機します'+(goal.notify.held?'（掘削の再開は「!掘削を続けて」）':''));
           return;
         }
         if(goal.deadline && Date.now()>goal.deadline){ const notify=goal.notify; stopChatMovement(); if(notify) chatReply(notify.channel,notify.username,'到着できませんでした。その場で待機します'); return; }
         if(cfg.idleEat && bot.food!==undefined && bot.food<=cfg.idleEatAt && Date.now()-(autopilot.lastIdleEatAt||0)>10000){ autopilot.idleEating=true; autopilot.lastIdleEatAt=Date.now(); clearControls(); try{bot.pathfinder.stop();}catch(_){} try{const r=await eatIdleFood(); apEvent('idle-eat',r.ok?`ate ${r.ate} food ${r.food}`:`failed ${r.error||'unknown'}`);}catch(e){apEvent('idle-eat',`failed ${String(e.message||e)}`);}finally{autopilot.idleEating=false; clearControls(); try{bot.pathfinder.stop();}catch(_){} autopilot.pathKey='';} return; }
-        // Water climb first: no horizontal goal movement until standing at the top.
-        if(goal.y>p.y+0.4){
-          const waters=bot.findBlocks({matching:b=>b&&b.name==="water",maxDistance:8,count:300})||[];
-          const cols=new Map();
-          for(const w of waters){ const k=w.x+","+w.z; if(!cols.has(k)) cols.set(k,[]); cols.get(k).push(w.y); }
-          let best=null;
-          for(const [k,ys] of cols){ const [x,z]=k.split(",").map(Number); const hd=Math.hypot(p.x-(x+0.5),p.z-(z+0.5)); const top=Math.max(...ys)+1; if(hd<3&&top>p.y+0.4&&ys.some(y=>Math.abs(y-p.y)<=4)&&(!best||hd<best.hd)) best={x,z,hd,top,ys}; }
-          if(best){
-            try{bot.pathfinder.stop();}catch(_){}
-            const inWater=blockName(p.floored())==="water"||blockName(p.floored().offset(0,1,0))==="water";
-            bot.setControlState("back",false); bot.setControlState("left",false); bot.setControlState("right",false); bot.setControlState("sprint",false); bot.setControlState("sneak",false);
-            if(p.y<best.top-0.85){
-              const cx=best.x+0.5,cz=best.z+0.5;
-              try{await bot.lookAt(new Vec3(cx,p.y+1.4,cz),true);}catch(_){}
-              bot.setControlState("forward",best.hd>0.22);
-              bot.setControlState("jump",inWater);
-              apAction('idle-water-climb','climb-first y='+p.y.toFixed(2)+' top='+best.top);
-              return;
-            }
-            if(!(bot.entity.onGround&&p.y>=best.top-0.25)){
-              const exits=[];
-              for(const [dx,dz] of [[-1,0],[0,1],[1,0],[0,-1]]){
-                const ex=best.x+dx,ez=best.z+dz;
-                const floor=bot.blockAt(new Vec3(ex,best.top-1,ez));
-                if(floor&&floor.boundingBox==="block"&&blockName(new Vec3(ex,best.top,ez))==="air"&&blockName(new Vec3(ex,best.top+1,ez))==="air") exits.push({x:ex+0.5,z:ez+0.5,hd:Math.hypot(p.x-(ex+0.5),p.z-(ez+0.5))});
-              }
-              exits.sort((a,b)=>a.hd-b.hd);
-              const exit=exits[0]||{x:best.x+0.5,z:best.z+0.5};
-              try{await bot.lookAt(new Vec3(exit.x,best.top+1.2,exit.z),true);}catch(_){}
-              bot.setControlState("forward",true);
-              bot.setControlState("jump",inWater||bot.entity.onGround);
-              apAction('idle-water-exit','exit-first y='+p.y.toFixed(2)+' top='+best.top);
-              return;
-            }
-          }
+        if(!advanceGoto(goal,dest,range)){
+          const notify=goal.notify, left=Math.round(p.distanceTo(new Vec3(dest.x,dest.y,dest.z)));
+          stopChatMovement();
+          const pit=chunkDigLoadState(), trapped=pit&&insideBox(chunkDigBox(pit),Math.floor(p.x),Math.floor(p.z))&&dest.y>p.y+3;
+          if(notify) chatReply(notify.channel,notify.username,`行ける道が見つかりませんでした（あと約${left}マス）。その場で待機します${trapped?'。「!階段を掘って」で地上までの階段を作れます':''}`);
+          return;
         }
-        // Ladder climb: pathfinder/direct steering to a point directly above spins and slips.
-        // Center on the ladder cell and keep moving into its support wall.
-        if(goal.y>p.y+1){
-          const base=p.floored();
-          let ladder=null;
-          for(const off of [[0,0,0],[0,1,0],[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[1,1,0],[-1,1,0],[0,1,1],[0,1,-1]]){
-            const b=bot.blockAt(base.offset(off[0],off[1],off[2]));
-            if(b&&b.name==='ladder'){ ladder=b; break; }
-          }
-          if(ladder){
-            const center=ladder.position.offset(0.5,0,0.5);
-            const hd=Math.hypot(p.x-center.x,p.z-center.z);
-            if(hd<1.35){
-              try{bot.pathfinder.stop();}catch(_){}
-              let facing=null; try{facing=ladder.getProperties()?.facing;}catch(_){}
-              const outward={north:[0,-1],south:[0,1],west:[-1,0],east:[1,0]}[facing]||[0,0];
-              const intoX=-outward[0], intoZ=-outward[1];
-              const now=Date.now();
-              if(!autopilot.ladderClimb){
-                autopilot.ladderClimb={at:now,y:p.y,jump:true};
-              } else if(p.y>autopilot.ladderClimb.y+0.5){
-                autopilot.ladderClimb.at=now; autopilot.ladderClimb.y=p.y;
-              } else if(now-autopilot.ladderClimb.at>1200){
-                // No rise (or slipping): jump into/while on the ladder.
-                autopilot.ladderClimb.jump=true; autopilot.ladderClimb.at=now; autopilot.ladderClimb.y=p.y;
-              }
-              if(bot.entity.onGround) autopilot.ladderClimb.jump=true;
-              const look=new Vec3(center.x+intoX*0.45,p.y+1.65,center.z+intoZ*0.45);
-              try{await bot.lookAt(look,true);}catch(_){}
-              bot.setControlState('back',false);
-              bot.setControlState('left',false);
-              bot.setControlState('right',false);
-              bot.setControlState('sprint',false);
-              bot.setControlState('sneak',false);
-              bot.setControlState('jump',!!autopilot.ladderClimb.jump);
-              bot.setControlState('forward',true);
-              apAction('idle-ladder-climb',`ladder ${ladder.position.x},${ladder.position.y},${ladder.position.z} facing=${facing} centerDist=${hd.toFixed(2)} jump=${!!autopilot.ladderClimb.jump} y=${p.y.toFixed(2)} goalY=${goal.y}`);
-              return;
-            }
-          }
-        }
-        pathTo(goal,range);
-        if(dist<6 || Date.now()-autopilot.lastMoveAt>1800) directMoveToward(goal,false);
         apAction('idle-only-goto',`path to ${goal.x},${goal.y},${goal.z} dist ${dist.toFixed(1)}`);
         return;
       }
@@ -2665,21 +2786,20 @@ async function autopilotTick(){
         if(cfg.idleEat && bot.food!==undefined && bot.food<=cfg.idleEatAt && Date.now()-(autopilot.lastIdleEatAt||0)>10000){ autopilot.idleEating=true; autopilot.lastIdleEatAt=Date.now(); clearControls(); try{bot.pathfinder.stop();}catch(_){} try{const r=await eatIdleFood(); apEvent('idle-eat',r.ok?`ate ${r.ate} food ${r.food}`:`failed ${r.error||'unknown'}`);}catch(e){apEvent('idle-eat',`failed ${String(e.message||e)}`);}finally{autopilot.idleEating=false; clearControls(); try{bot.pathfinder.stop();}catch(_){} autopilot.pathKey='';} return; }
         const target=bot.players[goal.username]?.entity;
         if(!target?.position){
-          clearControls(); try{bot.pathfinder.stop();}catch(_){}
+          releaseWhenIdle();
           if(goal.notify && Date.now()-(goal.lostNotifiedAt||0)>30000){ goal.lostNotifiedAt=Date.now(); chatReply(goal.notify.channel,goal.notify.username,`${goal.username}の位置が見えません。待機します`); }
           apAction('idle-follow',`waiting for ${goal.username}`);
           return;
         }
         const dist=p.distanceTo(target.position);
-        if(dist<=2.5){ clearControls(); try{bot.pathfinder.stop();}catch(_){} apAction('idle-follow',`near ${goal.username}`); return; }
-        pathTo(target.position,2);
-        if(dist<6 || Date.now()-autopilot.lastMoveAt>1800) directMoveToward(target.position,false);
+        followTo(target);
+        if(dist<=2.5){ apAction('idle-follow',`near ${goal.username}`); return; }
         apAction('idle-follow',`following ${goal.username} dist ${dist.toFixed(1)}`);
         return;
       }
       autopilot.goal={type:'idle'}; autopilot.currentTaskId=null;
       autopilot.exploreTarget=null; autopilot.exploreUntil=0;
-      clearControls(); try{bot.pathfinder.stop();}catch(_){}
+      releaseWhenIdle();
       if(cfg.idleEat && bot.food!==undefined && bot.food<=cfg.idleEatAt && !autopilot.idleEating && Date.now()-(autopilot.lastIdleEatAt||0)>10000){
         autopilot.idleEating=true; autopilot.lastIdleEatAt=Date.now();
         apAction('idle-eat',`food ${bot.food} <= ${cfg.idleEatAt}`);
@@ -3881,191 +4001,119 @@ async function cleanupScaffolds(token,opts={}){
   }
   return cleaned;
 }
-function chunkDigCells(chunkX,chunkZ,yTop,yBottom){
-  const cells=[];
-  for(let y=yTop;y>=yBottom;y--){
-    for(let rz=0;rz<16;rz++){
-      const z=chunkZ*16+rz;
-      const xs=[]; for(let rx=0;rx<16;rx++) xs.push(chunkX*16+rx);
-      if(rz%2===0) xs.reverse(); // east-first snake: bot enters from east water column
-      for(const x of xs) cells.push({x,y,z});
-    }
-  }
-  return cells;
-}
+// 掘る順番。約5列の帯にして往復する。帯の真ん中に立てば左右の列にも手が届くので、1列ずつより歩く距離がずっと短い。
+// 1層おきに逆順にして、掘り終えた場所のそばから次の層を始める
 function openPitCells(xMin,xMax,zMin,zMax,yTop,yBottom){
-  const cells=[];
+  const cells=[], rows=zMax-zMin+1, bands=Math.max(1,Math.round(rows/5));
   for(let y=yTop;y>=yBottom;y--){
-    let row=0;
-    for(let z=zMin;z<=zMax;z++,row++){
-      const xs=[]; for(let x=xMin;x<=xMax;x++) xs.push(x);
-      if(row%2) xs.reverse();
-      for(const x of xs) cells.push({x,y,z});
+    const layer=[];
+    for(let b=0;b<bands;b++){
+      const z0=zMin+Math.round(b*rows/bands), z1=zMin+Math.round((b+1)*rows/bands)-1;
+      for(let i=0;i<=xMax-xMin;i++) for(let j=0;j<=z1-z0;j++) layer.push({x:b%2?xMin+i:xMax-i,y,z:i%2?z1-j:z0+j});
     }
+    cells.push(...((yTop-y)%2?layer.reverse():layer));
   }
   return cells;
 }
-let waterColumnCache={at:0,cols:{}};
-let waterFailCooldown={at:0,targetY:null,x:0,y:0,z:0};
-async function waterVerticalMove(targetY,token){ recordOpt('waterVerticalCall');
-  if(!bot.entity?.position) return {ok:false,error:'no position'};
-  if(Date.now()-waterFailCooldown.at<20000&&waterFailCooldown.targetY===targetY&&Math.hypot(bot.entity.position.x-waterFailCooldown.x,bot.entity.position.z-waterFailCooldown.z)<3&&Math.abs(bot.entity.position.y-waterFailCooldown.y)<3){
-    recordOpt('waterVerticalCooldownSkip');
-    return {ok:false,error:'water vertical cooldown',y:bot.entity.position.y};
+// ===== 立てる場所と水流エレベーター =====
+const SIDES=[[1,0],[-1,0],[0,1],[0,-1]];
+function isWaterName(n){ return n==='water'||n==='bubble_column'; }
+// 名前の一覧ではなく当たり判定で見るので、松明や花があっても壁と間違えない
+function canStand(x,y,z){
+  const [floor,feet,head]=[-1,0,1].map(d=>bot.blockAt(new Vec3(x,y+d,z),false));
+  if(!floor||!feet||!head||floor.boundingBox!=='block'||['ladder','magma_block','cactus'].includes(floor.name)) return false;
+  return [feet,head].every(b=>b.boundingBox==='empty'&&!isWaterName(b.name)&&!['lava','fire','cobweb','powder_snow'].includes(b.name));
+}
+// 泡には向きがある。ソウルサンドの泡は上へ、マグマブロックの泡は下へ流れる
+function waterFlow(block){
+  if(block?.name==='water') return 'still';
+  if(block?.name!=='bubble_column') return null;
+  try{ return block.getProperties().drag===true?'down':'up'; }catch(_){ return 'up'; }
+}
+// (x,z) の柱で、y のあたりから途切れずに続く水の範囲。石などで塞がれた先は含めない
+function waterRunAt(x,z,y){
+  const flow=yy=>waterFlow(bot.blockAt(new Vec3(x,yy,z)));
+  const start=[0,1,-1].map(d=>Math.floor(y)+d).find(yy=>flow(yy));
+  if(start===undefined) return null;
+  const flows=new Set([flow(start)]); let min=start,max=start;
+  while(flow(min-1)) flows.add(flow(--min));
+  while(flow(max+1)) flows.add(flow(++max));
+  return {x,z,min,max,top:max+1,flow:flows.has('down')?'down':flows.has('up')?'up':'still'};
+}
+// 使える柱を、よい順に返す。goalY を省くと「上へ行ける柱」を探す
+function findLifts(goalY=null,dest=null){
+  const p=bot.entity.position, runs=new Map();
+  const ids=['water','bubble_column'].map(n=>bot.registry.blocksByName[n]?.id).filter(v=>v!==undefined);
+  for(const w of bot.findBlocks({matching:ids,maxDistance:40,count:8000})){
+    const key=w.x+','+w.z, known=runs.get(key)||[];
+    if(known.some(r=>w.y>=r.min&&w.y<=r.max)) continue;
+    const run=waterRunAt(w.x,w.z,w.y); if(run) runs.set(key,[...known,run]);
   }
-  if(Math.abs(targetY-bot.entity.position.y)<=3) return {ok:true,reason:'small height diff',y:bot.entity.position.y};
-  const up=targetY>bot.entity.position.y;
-  const failedCols=new Set();
-  for(let segment=0;segment<6;segment++){
-    throwIfCancelled(token);
-    const p=bot.entity.position;
-    if(Math.abs(p.y-targetY)<=1.2) break;
-    let waters=[];
-    try{ waters=bot.findBlocks({matching:b=>b&&(b.name==='water'||b.name==='bubble_column'),maxDistance:32,count:2000})||[]; }catch(_){}
-    if(!waters.length) return {ok:false,error:'no nearby water',y:p.y};
-    const cols=new Map();
-    for(const w of waters){
-      const k=w.x+','+w.z;
-      if(!cols.has(k)) cols.set(k,{x:w.x,z:w.z,ys:[]});
-      cols.get(k).ys.push(w.y);
-    }
-    // findBlocks can truncate before the known pit water columns; scan the
-    // whole pit-edge rectangle directly.  A column whose water resumes above
-    // a stone plug is NOT continuous: -178,258 has water at y64 but stone at
-    // y62..63, which trapped the bot at y60.2.  Rank by the contiguous run
-    // that contains/near the bot's current height, not by min/max water Y.
-    const knownWaterList=[];
-    for(let kx=-180;kx<=-176;kx++) for(let kz=255;kz<=260;kz++) knownWaterList.push([kx,kz]);
-    if(!waterColumnCache.at||Date.now()-waterColumnCache.at>10000){
-      waterColumnCache={at:Date.now(),cols:{}};
-      for(const [kx,kz] of knownWaterList){
-        const ys=[];
-        for(let y=-64;y<=72;y++){ const b=bot.blockAt(new Vec3(kx,y,kz)); if(b&&(b.name==='water'||b.name==='bubble_column')) ys.push(y); }
-        if(ys.length) waterColumnCache.cols[kx+','+kz]=ys;
-      }
-      recordOpt('waterColumnScan');
-    } else recordOpt('waterColumnCacheHit');
-    for(const [k,ys] of Object.entries(waterColumnCache.cols)){
-      const [kx,kz]=k.split(',').map(Number);
-      cols.set(k,{x:kx,z:kz,ys:[...ys]});
-    }
-    const knownWater=new Set(knownWaterList.map(([x,z])=>x+','+z));
-    const candidates=[...cols.values()].map(c=>{
-      c.ys=[...new Set(c.ys)].sort((a,b)=>a-b);
-      c.minY=c.ys[0]; c.maxY=c.ys[c.ys.length-1];
-      const runs=[];
-      for(const y of c.ys){
-        const last=runs[runs.length-1];
-        if(last&&y===last.max+1) last.max=y;
-        else runs.push({min:y,max:y});
-      }
-      runs.sort((a,b)=>{
-        const da=p.y<a.min?a.min-p.y:p.y>a.max?p.y-a.max:0;
-        const db=p.y<b.min?b.min-p.y:p.y>b.max?p.y-b.max:0;
-        return da-db||(b.max-b.min)-(a.max-a.min);
-      });
-      const run=runs[0]||{min:c.minY,max:c.maxY};
-      c.contiguousMin=run.min; c.contiguousMax=run.max;
-      c.blockedAbove=blockName(new Vec3(c.x,run.max+1,c.z));
-      c.blockedBelow=blockName(new Vec3(c.x,run.min-1,c.z));
-      c.hd=Math.hypot(p.x-(c.x+0.5),p.z-(c.z+0.5));
-      c.nearCurrent=run.min<=p.y+2&&run.max>=p.y-2;
-      c.extension=up?run.max:-run.min;
-      c.reaches=up?run.max>=targetY-3:run.min<=targetY+2;
-      c.blocked=up?isSolid(c.blockedAbove):isSolid(c.blockedBelow);
-      return c;
-    }).filter(c=>(c.hd<=28||knownWater.has(c.x+','+c.z))&&c.nearCurrent&&!failedCols.has(c.x+','+c.z)&&(c.reaches||(up?c.contiguousMax>p.y+1:c.contiguousMin<p.y-1)));
-    candidates.sort((a,b)=>(Number(b.reaches)-Number(a.reaches))||(Number(a.blocked)-Number(b.blocked))||((b.extension-b.hd*1.5)-(a.extension-a.hd*1.5))||(Number(knownWater.has(b.x+','+b.z))-Number(knownWater.has(a.x+','+a.z)))||(a.hd-b.hd));
-    const best=candidates[0];
-    if(!best){ if(up&&p.y>=targetY-4.5) break; return {ok:false,error:'no continuous water column extending toward target',y:p.y}; }
-    const segmentTarget=up?Math.min(targetY,best.contiguousMax+0.8):Math.max(targetY,best.contiguousMin);
-    apEvent('water-vertical',`segment ${segment} column ${best.x},${best.z} y ${p.y.toFixed(1)}->${segmentTarget} target ${targetY} contiguous ${best.contiguousMin}..${best.contiguousMax} blockedAbove=${best.blockedAbove} blockedBelow=${best.blockedBelow}`);
-    // Reach the column: pathfind around bedrock/scaffold at the bottom, then swim to centre.
-    const approachDist=Math.hypot(bot.entity.position.x-(best.x+0.5),bot.entity.position.z-(best.z+0.5));
-    const feetNow=blockName(bot.entity.position.floored());
-    const inWaterNow=['water','bubble_column'].includes(feetNow);
-    if(approachDist>1.5&&!inWaterNow&&approachDist>3.5){
-      try{ await gotoPos(best.x+0.5,Math.min(bot.entity.position.y,segmentTarget),best.z+0.5,0.8,20000,token); }catch(e){ throwIfCancelled(token); apEvent('water-vertical-approach-fail',best.x+','+best.z+' '+String(e.message||e)); }
-      clearControls();
-    }
-    const centreDeadline=Date.now()+10000;
-    while(Date.now()<centreDeadline&&Math.hypot(bot.entity.position.x-(best.x+0.5),bot.entity.position.z-(best.z+0.5))>0.45){
-      throwIfCancelled(token);
-      const q=bot.entity.position;
-      await bot.lookAt(new Vec3(best.x+0.5,q.y+(up?1.5:-1),best.z+0.5),true).catch(()=>{});
-      bot.setControlState('forward',true);
-      bot.setControlState('jump',up);
-      bot.setControlState('sneak',!up);
-      bot.setControlState('sprint',false);
-      await new Promise(r=>setTimeout(r,200));
-    }
-    const deadline=Date.now()+60000;
-    const segmentStartY=bot.entity.position.y;
-    let bestProgress=0,lastProgressAt=Date.now();
-    while(Date.now()<deadline){
-      throwIfCancelled(token);
-      const q=bot.entity.position;
-      if(Math.abs(q.y-segmentTarget)<=1.0) break;
-      if(up?q.y>segmentTarget+1:q.y<segmentTarget-1) break;
-      const progress=up?q.y-segmentStartY:segmentStartY-q.y;
-      if(progress>bestProgress+0.3){ bestProgress=progress; lastProgressAt=Date.now(); }
-      if(Date.now()-lastProgressAt>12000) break;
-      await bot.lookAt(new Vec3(best.x+0.5,q.y+(up?2:-2),best.z+0.5),true).catch(()=>{});
-      bot.setControlState('forward',Math.hypot(q.x-(best.x+0.5),q.z-(best.z+0.5))>0.25);
-      bot.setControlState('jump',up);
-      bot.setControlState('sneak',!up);
-      bot.setControlState('sprint',false);
-      await new Promise(r=>setTimeout(r,250));
-    }
-    clearControls();
-    if(Math.abs(bot.entity.position.y-targetY)<=1.2) break;
-    if(up&&bot.entity.position.y>=targetY-3.5) break;
-    if(!up&&bot.entity.position.y<targetY-6){ apEvent('water-vertical-overshoot','y '+bot.entity.position.y.toFixed(1)+' target '+targetY); break; }
-    if(up&&bot.entity.position.y>targetY+6){ apEvent('water-vertical-overshoot','y '+bot.entity.position.y.toFixed(1)+' target '+targetY); break; }
-    const centreDist=Math.hypot(bot.entity.position.x-(best.x+0.5),bot.entity.position.z-(best.z+0.5));
-    if(centreDist>1.2&&(up?bot.entity.position.y<p.y+2:bot.entity.position.y>p.y-2)){
-      failedCols.add(best.x+','+best.z);
-      apEvent('water-vertical-column-unreachable',best.x+','+best.z+' dist '+centreDist.toFixed(1)+' y '+bot.entity.position.y.toFixed(1));
-      continue;
-    }
-    const netProgress=up?bot.entity.position.y-p.y:p.y-bot.entity.position.y;
-    if(netProgress<2&&Math.abs(bot.entity.position.y-segmentTarget)>2){
-      failedCols.add(best.x+','+best.z);
-      apEvent('water-vertical-column-no-progress',best.x+','+best.z+' net '+netProgress.toFixed(1)+' y '+bot.entity.position.y.toFixed(1));
-      continue;
-    }
+  const lifts=[];
+  for(const run of [...runs.values()].flat()){
+    if(run.max-run.min<2) continue; // 池や水たまり
+    const sides=y=>SIDES.filter(([dx,dz])=>canStand(run.x+dx,y,run.z+dz)).map(([dx,dz])=>({x:run.x+dx+0.5,y,z:run.z+dz+0.5}));
+    const levels=[]; for(let y=run.min;y<=run.top;y++) levels.push(...sides(y));
+    const gain=e=>goalY===null?e.y-p.y:Math.abs(p.y-goalY)-Math.abs(e.y-goalY);
+    // 上向きの泡は途中で止まれないので、出口は上端だけ
+    const near=e=>goalY===null||Math.abs(e.y-goalY)<=Math.max(4,gain(e)); // 乗っても目的の高さから遠いままなら使わない
+    const exit=levels.filter(e=>gain(e)>2&&near(e)&&(run.flow!=='up'||e.y===run.top)).sort((a,b)=>gain(b)-gain(a))[0];
+    if(!exit) continue;
+    const up=exit.y>p.y; if(run.flow===(up?'down':'up')) continue;
+    const inside=Math.floor(p.x)===run.x&&Math.floor(p.z)===run.z&&p.y>=run.min-1&&p.y<=run.top+1;
+    const walk=e=>Math.hypot(e.x-p.x,e.z-p.z)+Math.abs(e.y-p.y)*2;
+    const entry=inside?null:levels.filter(e=>up?e.y<exit.y-2:e.y>exit.y+2).sort((a,b)=>walk(a)-walk(b))[0];
+    if(!inside&&!entry) continue;
+    lifts.push({x:run.x,z:run.z,min:run.min,top:run.top,flow:run.flow,exit,entry,score:(entry?walk(entry):0)-gain(exit)+(dest?Math.hypot(exit.x-dest.x,exit.z-dest.z)/2:0)});
   }
-  clearControls();
-  // At the top, stand on solid footing before any horizontal target movement.
-  if(up&&bot.entity.position.y>=targetY-4.5){
-    const p=bot.entity.position;
-    const stands=[];
-    for(let dx=-3;dx<=3;dx++) for(let dz=-3;dz<=3;dz++){
-      if(!dx&&!dz) continue;
-      const fx=Math.floor(p.x)+dx,fz=Math.floor(p.z)+dz;
-      for(const fy of [Math.round(targetY)-2,Math.round(targetY)-1,Math.round(targetY),Math.round(targetY)+1,Math.round(targetY)+2]){
-        const floor=bot.blockAt(new Vec3(fx,fy-1,fz));
-        if(!floor||floor.boundingBox!=='block') continue;
-        if(!['air','cave_air'].includes(blockName(new Vec3(fx,fy,fz)))) continue;
-        if(!['air','cave_air'].includes(blockName(new Vec3(fx,fy+1,fz)))) continue;
-        stands.push({x:fx+0.5,y:fy,z:fz+0.5,dist:Math.hypot(p.x-(fx+0.5),p.z-(fz+0.5))+Math.abs(fy-targetY)});
-        break;
-      }
-    }
-    stands.sort((a,b)=>a.dist-b.dist);
-    for(const st of stands.slice(0,4)){
-      try{ await gotoPos(st.x,st.y,st.z,0.5,12000,token); }catch(e){ throwIfCancelled(token); }
-      if(bot.entity.position.y>=st.y-1&&Math.hypot(bot.entity.position.x-st.x,bot.entity.position.z-st.z)<1.2){
-        apEvent('water-vertical-footing',st.x+','+st.y+','+st.z);
-        break;
-      }
-      if(bot.entity.position.y<targetY-4) break;
-    }
-  }
+  return lifts.sort((a,b)=>a.score-b.score);
+}
+function newRide(lift){
+  haltPath(); clearControls();
   const y=bot.entity.position.y;
-  const ok=up?y>=targetY-3.5:Math.abs(y-targetY)<=2.5;
+  apEvent('water-lift',`column ${lift.x},${lift.z} ${lift.flow} y ${y.toFixed(1)} -> exit ${lift.exit.x},${lift.exit.y},${lift.exit.z}`);
+  return {...lift,up:lift.exit.y>y,best:Infinity,bestAt:Date.now()};
+}
+// 1コマぶんの操縦。足場に立つまで 'riding' を返し続けるので、水面で次の移動が始まって沈み直すことがない
+function rideStep(r){
+  const p=bot.entity.position, feet=p.floored(), now=Date.now();
+  const wet=isWaterName(blockName(feet))||isWaterName(blockName(feet.offset(0,1,0)));
+  if(bot.entity.onGround&&!wet&&Math.abs(p.y-r.exit.y)<0.6&&Math.hypot(p.x-r.exit.x,p.z-r.exit.z)<0.9) return 'done';
+  const left=Math.abs(p.y-r.exit.y);
+  if(left<r.best-0.3){ r.best=left; r.bestAt=now; } else if(now-r.bestAt>8000) return 'failed';
+  const level=r.up?p.y>=r.exit.y-0.9:p.y<=r.exit.y+0.4;
+  const dx=(level?r.exit.x:r.x+0.5)-p.x, dz=(level?r.exit.z:r.z+0.5)-p.z, hd=Math.hypot(dx,dz);
+  if(hd>0.05) bot.look(Math.atan2(-dx,-dz),0,true).catch(()=>{});
+  for(const c of ['back','left','right','sprint']) bot.setControlState(c,false);
+  bot.setControlState('forward',hd>(level?0.1:0.2));
+  bot.setControlState('jump',level?(wet?p.y<r.exit.y+0.3:bot.entity.onGround&&r.exit.y>p.y+0.4):r.up&&wet);
+  bot.setControlState('sneak',!r.up&&!level);
+  return 'riding';
+}
+// 乗り口まで歩いて、乗って、足場に立つところまで
+async function takeLift(goalY,token){
+  let error='no usable water column';
+  for(const lift of findLifts(goalY).slice(0,3)){
+    throwIfCancelled(token);
+    if(lift.entry){ try{ await gotoPos(lift.entry.x,lift.entry.y,lift.entry.z,0.5,20000,token); }catch(e){ throwIfCancelled(token); error='cannot reach the column: '+String(e.message||e); continue; } }
+    const ride=newRide(lift); let state;
+    try{ while((state=rideStep(ride))==='riding'){ await new Promise(r=>setTimeout(r,50)); throwIfCancelled(token); } } finally { clearControls(); }
+    if(state==='done') return {ok:true,y:bot.entity.position.y};
+    error='no progress in the column';
+  }
+  return {ok:false,error,y:bot.entity.position.y};
+}
+let waterFailCooldown={at:0,targetY:null,x:0,y:0,z:0};
+async function waterVerticalMove(targetY,token){
+  recordOpt('waterVerticalCall');
+  if(!bot.entity?.position) return {ok:false,error:'no position'};
+  const p=bot.entity.position, c=waterFailCooldown;
+  if(Date.now()-c.at<20000&&c.targetY===targetY&&Math.hypot(p.x-c.x,p.y-c.y,p.z-c.z)<3){ recordOpt('waterVerticalCooldownSkip'); return {ok:false,error:'water vertical cooldown',y:p.y}; }
+  if(Math.abs(targetY-p.y)<=3&&!bot.entity.isInWater) return {ok:true,reason:'small height diff',y:p.y};
+  const r=await takeLift(targetY,token);
+  const y=bot.entity.position.y, ok=r.ok&&Math.abs(y-targetY)<=3.5;
   if(!ok) waterFailCooldown={at:Date.now(),targetY,x:bot.entity.position.x,y,z:bot.entity.position.z};
-  return {ok,y,error:ok?undefined:'water vertical move did not reach target height'};
+  return {ok,y,error:ok?undefined:(r.error||'exit is too far from the target height')};
 }
 function chunkDigPickaxe(){
   const picks=bot.inventory.items().filter(i=>i.name.endsWith('_pickaxe')).map(i=>{
@@ -4194,65 +4242,24 @@ async function chunkDigChestTrip(chestPos,token,reason){
   }
   return {ok:true,deposited,withdrawn};
 }
-async function chunkDigScaffoldEscape(token,cell){
-  // Hard no-scaffold rule: never place escape/bridge/stair blocks.
-  return false;
-}
 let ladderCache={at:0,list:[]};
-async function chunkDigLadderClimb(token,targetY){
+// はしごは経路探索がそのまま登り降りできる。登った先の足場を目的地にするだけでよい。
+// targetY を省くと、いちばん近いはしごの上端まで登る
+async function chunkDigLadderClimb(token,targetY=null){
   recordOpt('ladderClimbCall');
-  let ladders=[];
-  if(Date.now()-ladderCache.at<15000&&ladderCache.list.length){ ladders=ladderCache.list; recordOpt('ladderCacheHit'); }
-  else { try{ ladders=bot.findBlocks({matching:b=>b&&b.name==="ladder",maxDistance:48,count:300})||[]; }catch(_){} ladderCache={at:Date.now(),list:ladders}; }
-  if(!ladders.length) return {ok:false,error:"no ladder"};
-  const cols=new Map();
-  for(const p of ladders){ const k=p.x+","+p.z; if(!cols.has(k)) cols.set(k,[]); cols.get(k).push(p); }
-  const p0=bot.entity.position;
-  const candidates=[...cols.values()].map(ps=>({x:ps[0].x,z:ps[0].z,minY:Math.min(...ps.map(p=>p.y)),maxY:Math.max(...ps.map(p=>p.y)),dist:Math.hypot(p0.x-(ps[0].x+0.5),p0.z-(ps[0].z+0.5))}))
-    .filter(c=>c.maxY>=targetY&&c.minY<=p0.y+2).sort((a,b)=>a.dist-b.dist);
-  if(!candidates.length) return {ok:false,error:"no ladder reaching target"};
-  const c=candidates[0];
-  const baseBlock=bot.blockAt(new Vec3(c.x,Math.max(c.minY,Math.floor(p0.y)),c.z));
-  const facing=baseBlock?.getProperties?.().facing;
-  const support={west:[1,0],east:[-1,0],south:[0,-1],north:[0,1]}[facing]||[1,0];
-  apEvent("chunk-dig-ladder","column "+c.x+","+c.z+" y "+c.minY+".."+c.maxY+" facing "+facing+" target "+targetY);
-  const base={x:c.x-support[0]+0.5,y:Math.max(c.minY,p0.y),z:c.z-support[1]+0.5};
-  autopilot.plan=planAStar(base);
-  const baseDeadline=Date.now()+8000;
-  while(Date.now()<baseDeadline&&Math.hypot(bot.entity.position.x-base.x,bot.entity.position.z-base.z)>0.45){
+  if(Date.now()-ladderCache.at>=15000||!ladderCache.list.length) ladderCache={at:Date.now(),list:bot.findBlocks({matching:bot.registry.blocksByName.ladder.id,maxDistance:48,count:600})};
+  else recordOpt('ladderCacheHit');
+  if(!ladderCache.list.length) return {ok:false,error:'no ladder'};
+  const p=bot.entity.position, exits=[];
+  for(const l of ladderCache.list) for(const [dx,dz] of SIDES) for(const y of [l.y,l.y+1]) if(y>p.y+2&&canStand(l.x+dx,y,l.z+dz)) exits.push({x:l.x+dx+0.5,y,z:l.z+dz+0.5});
+  const height=e=>targetY===null?-e.y:Math.abs(e.y-targetY);
+  const usable=exits.filter(e=>targetY===null||Math.abs(e.y-targetY)<=3.5).sort((a,b)=>height(a)-height(b)||Math.hypot(a.x-p.x,a.z-p.z)-Math.hypot(b.x-p.x,b.z-p.z));
+  for(const e of usable.slice(0,3)){
     throwIfCancelled(token);
-    directMoveToward(base,false);
-    await new Promise(r=>setTimeout(r,200));
+    apEvent('chunk-dig-ladder',`exit ${e.x},${e.y},${e.z} target ${targetY}`);
+    try{ await gotoPos(e.x,e.y,e.z,0.7,15000+(e.y-p.y)*700,token); return {ok:true,y:bot.entity.position.y}; }catch(err){ throwIfCancelled(token); }
   }
-  clearControls();
-  if(Math.hypot(bot.entity.position.x-base.x,bot.entity.position.z-base.z)>0.75) return {ok:false,error:"ladder base unreachable",x:c.x,z:c.z,y:bot.entity.position.y};
-  apEvent("chunk-dig-ladder-base","pos "+bot.entity.position.x.toFixed(1)+","+bot.entity.position.y.toFixed(1)+","+bot.entity.position.z.toFixed(1));
-  const deadline=Date.now()+30000;
-  let lastY=bot.entity.position.y,lastMove=Date.now();
-  while(Date.now()<deadline&&bot.entity.position.y<targetY){
-    throwIfCancelled(token);
-    const q=bot.entity.position;
-    if(q.y>lastY+0.3){ lastY=q.y; lastMove=Date.now(); }
-    if(Date.now()-lastMove>6000) break;
-    await bot.lookAt(new Vec3(c.x+0.5+support[0],q.y+2,c.z+0.5+support[1]),true).catch(()=>{});
-    bot.setControlState("forward",true);
-    bot.setControlState("jump",Date.now()-lastMove>2500);
-    bot.setControlState("sprint",false);
-    await new Promise(r=>setTimeout(r,250));
-  }
-  clearControls();
-  // Step onto footing at top before moving to target.
-  if(bot.entity.position.y>=targetY-1){
-    for(const [dx,dz] of [[support[0],support[1]],[1,0],[-1,0],[0,1],[0,-1]]){
-      const fx=c.x+dx,fz=c.z+dz;
-      const floor=bot.blockAt(new Vec3(fx,targetY-1,fz));
-      if(floor&&floor.boundingBox==="block"&&["air","cave_air"].includes(blockName(new Vec3(fx,targetY,fz)))){
-        try{ await gotoPos(fx+0.5,targetY,fz+0.5,0.5,15000,token); }catch(e){ throwIfCancelled(token); }
-        break;
-      }
-    }
-  }
-  return {ok:bot.entity.position.y>=targetY-1,x:c.x,z:c.z,minY:c.minY,maxY:c.maxY,y:bot.entity.position.y};
+  return {ok:false,error:usable.length?'ladder unreachable':'no ladder reaching target',y:bot.entity.position.y};
 }
 
 async function chunkDigStairRecovery(token,targetY,preferDir=null){
@@ -4372,254 +4379,335 @@ async function chunkDigDigOutStep(token){
     try{ await gotoPos(tx+0.5,bp.y,tz+0.5,0.45,4000,token); }catch(e){ throwIfCancelled(token); }
     clearControls();
     if(Math.hypot(bot.entity.position.x-(tx+0.5),bot.entity.position.z-(tz+0.5))<0.8&&bot.entity.position.y>=bp.y-1.2) return true;
-    directMoveToward(new Vec3(tx+0.5,bp.y,tz+0.5),false);
-    await new Promise(r=>setTimeout(r,700)); clearControls();
-    if(Math.hypot(bot.entity.position.x-(tx+0.5),bot.entity.position.z-(tz+0.5))<0.8&&bot.entity.position.y>=bp.y-1.2) return true;
+    if(await stepTo(tx+0.5,tz+0.5,token)) return true;
   }
   return false;
 }
-async function chunkDigFallRecovery(token,targetY){
-  if(!bot.entity?.position||bot.entity.position.y>=targetY-1) return true;
-  const fallStartY=bot.entity.position.y; recordOpt('fallRecoveryCall');
-  apEvent('chunk-dig-fall-recovery','no-scaffold y '+bot.entity.position.y.toFixed(1)+' -> '+targetY);
-  if(bot.food<=14){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-fall-eat',r.ate+' food '+bot.food); }
-  throwIfCancelled(token);
-  let wr=await waterVerticalMove(targetY,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
-  apEvent('chunk-dig-fall-water-first',JSON.stringify(wr));
-  if(bot.entity.position.y>=targetY-1) return true;
-  let ladder=await chunkDigLadderClimb(token,targetY).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
-  apEvent('chunk-dig-fall-ladder',JSON.stringify(ladder));
-  if(ladder.ok||bot.entity.position.y>=targetY-1) return true;
-  const stair=await chunkDigStairRecovery(token,targetY).catch(e=>{throwIfCancelled(token);return false;});
-  apEvent('chunk-dig-existing-step-result',String(stair)+' y '+bot.entity.position.y.toFixed(1));
-  if(stair||bot.entity.position.y>=targetY-1) return true;
-  const yAfterFirstRound=bot.entity.position.y;
-  if(yAfterFirstRound<=fallStartY+0.5&&targetY-yAfterFirstRound>8){
-    // No vertical progress at all: repeating water/ladder only burns time.
-    // One dig-out tunnel attempt toward the east pit, then give up fast.
-    let dugOut=false;
-    for(let i=0;i<24&&bot.entity.position.x<-193;i++){
-      dugOut=await chunkDigDigOutStep(token).catch(e=>{throwIfCancelled(token);return false;});
-      if(!dugOut) break;
+// 隣のマスへ1歩だけ動く。50ミリ秒ごとに足元の先を確かめ、床がなければ止まる。
+// 以前は0.7〜0.9秒押しっぱなしにしていたので、約3マス進んで穴の縁から落ちていた。
+async function stepTo(x,z,token=null,maxMs=1200){
+  const deadline=Date.now()+maxMs;
+  try{
+    while(Date.now()<deadline){
+      throwIfCancelled(token);
+      const p=bot.entity.position, dx=x-p.x, dz=z-p.z, d=Math.hypot(dx,dz);
+      if(d<0.25) return true;
+      const ax=Math.floor(p.x+dx/d*0.6), az=Math.floor(p.z+dz/d*0.6), ay=Math.floor(p.y+0.01);
+      if(bot.entity.onGround&&![1,2].some(k=>bot.blockAt(new Vec3(ax,ay-k,az))?.boundingBox==='block')) return false;
+      bot.look(Math.atan2(-dx,-dz),0,true).catch(()=>{});
+      bot.setControlState('forward',true);
+      await new Promise(r=>setTimeout(r,50));
     }
-    apEvent('chunk-dig-fall-digout',String(dugOut)+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
-    if(bot.entity.position.x>=-194){
-      wr=await waterVerticalMove(targetY,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
-      apEvent('chunk-dig-fall-water-after-digout',JSON.stringify(wr));
-      if(bot.entity.position.y>=targetY-1) return true;
-    }
-    recordOptFailure('recovery-incomplete zero-progress');
-    apEvent('chunk-dig-no-scaffold-recovery-incomplete','y '+bot.entity.position.y.toFixed(1)+' target '+targetY+' zero-progress early exit');
     return false;
-  }
-  if(bot.food<=14){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-fall-eat',r.ate+' food '+bot.food); }
-  wr=await waterVerticalMove(targetY,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
-  apEvent('chunk-dig-fall-water',JSON.stringify(wr));
-  if(bot.entity.position.y>=targetY-1) return true;
-  ladder=await chunkDigLadderClimb(token,targetY).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
-  apEvent('chunk-dig-fall-ladder-retry',JSON.stringify(ladder));
-  const ok=ladder.ok||bot.entity.position.y>=targetY-1;
-  if(!ok) apEvent('chunk-dig-no-scaffold-recovery-incomplete','y '+bot.entity.position.y.toFixed(1)+' target '+targetY+' water/ladder/existing terrain only');
-  return ok;
+  } finally { clearControls(); }
 }
 
-async function chunkDigDescendScaffold(token,targetY,cell){
-  // Hard no-scaffold rule: descending may use water, ladders, existing
-  // terrain, or digging an existing stair; never placed scaffold floors.
+// ===== 掘るマスに手が届く立ち位置 =====
+const REACH=4.5; // 目からブロックの中心まで
+function digReach(cell){
+  const p=bot.entity.position;
+  if(Math.floor(p.x)===cell.x&&Math.floor(p.z)===cell.z&&p.y>cell.y+0.5) return false; // 真上に立ったまま足元は掘らない
+  return Math.hypot(p.x-cell.x-0.5,p.y+1.62-cell.y-0.5,p.z-cell.z-0.5)<=REACH;
+}
+// まだ掘っていない段の上だけでなく、掘り終えた床も候補に入れる。
+// 以前は上の段だけだったので、層の最後の1個の上に取り残され、残りを全部「届かない」と飛ばしていた。
+function standSpots(cell,upcoming=[]){
+  const p=bot.entity.position, spots=[];
+  for(let dx=-3;dx<=3;dx++) for(let dz=-3;dz<=3;dz++) for(let y=cell.y+2;y>=cell.y-3;y--){
+    if(!dx&&!dz&&y>cell.y-2) continue;
+    if(Math.hypot(dx,y+1.62-cell.y-0.5,dz)>REACH-0.3||!canStand(cell.x+dx,y,cell.z+dz)) continue;
+    const s={x:cell.x+dx+0.5,y,z:cell.z+dz+0.5}; s.dist=Math.hypot(p.x-s.x,p.z-s.z)+Math.abs(p.y-y)*1.5;
+    // これから掘るマスに多く手が届く場所ほどよい。近さだけで選ぶと、1マス掘るたびに歩くことになる
+    const covers=upcoming.filter(c=>Math.hypot(s.x-c.x-0.5,y+1.62-c.y-0.5,s.z-c.z-0.5)<=REACH-0.2&&(c.x!==cell.x+dx||c.z!==cell.z+dz||c.y<y-2)).length;
+    s.cost=s.dist-covers*2; spots.push(s);
+  }
+  return spots.sort((a,b)=>a.cost-b.cost);
+}
+
+function standCell(){ const p=bot.entity.position.offset(0,0.2,0).floored(); return {x:p.x,y:p.y,z:p.z}; }
+function solidAt(x,y,z){ const b=bot.blockAt(new Vec3(x,y,z)); return !b||b.boundingBox==='block'; }
+// 掘ると、無傷で降りられない深さの穴が開くマスか
+function opensShaft(c){ return ![1,2,3].some(d=>solidAt(c.x,c.y-d,c.z)); }
+// from から歩いて行ける足場を、近い順に1つずつ返す。経路探索と同じ規則を使うので、結果が食い違わない。
+// removed を渡すと、そのマスを掘ったあとの様子を調べる
+function* flood(from=standCell(),removed=null){
+  const rules=getMovements(), cells=[{...from,steps:0,remainingBlocks:0}], seen=new Set([scaffoldKey(from.x,from.y,from.z)]);
+  for(let i=0;i<cells.length;i++){
+    yield cells[i];
+    for(const n of rules.getNeighbors(cells[i])){
+      const k=scaffoldKey(n.x,n.y,n.z); if(seen.has(k)||(removed&&n.x===removed.x&&n.z===removed.z&&n.y===removed.y+1)) continue;
+      seen.add(k); cells.push({x:n.x,y:n.y,z:n.z,steps:cells[i].steps+1,remainingBlocks:0});
+    }
+  }
+}
+function walkableCells(limit=600){ const out=[]; for(const c of flood()){ out.push(c); if(out.length>=limit) break; } return out; }
+// そのマスを掘ったあとも、from から固い地面（下に3マス以上の岩）まで歩いて戻れるか。
+// 空洞の天井の上で周りを全部掘ってしまい、取り残されるのを防ぐ
+function hasWayOut(from,removed){
+  let looked=0;
+  for(const c of flood(from,removed)){
+    if([1,2,3].every(d=>solidAt(c.x,c.y-d,c.z)&&!(removed&&c.x===removed.x&&c.z===removed.z&&c.y-d===removed.y))) return true;
+    if(++looked>=150) break;
+  }
   return false;
 }
+// from に立って c を掘っても、取り残されないか。自分より上のマスなら足場には関係ない
+function keepsFooting(from,c){
+  if(c.y>=from.y||!opensShaft(c)||hasWayOut(from,c)) return true;
+  if(hasWayOut(from,null)) return false;
+  let area=0; for(const _ of flood(from,c)) if(++area>=6) return true; // もともと空洞だらけの所: 動ける広さが残ればよい
+  return false;
+}
+function canDigNow(c){ return digReach(c)&&keepsFooting(standCell(),c); }
 
-async function chunkDigDescendStair(token,targetY,cell){
-  if(!bot.entity?.position||bot.entity.position.y<=targetY) return true;
-  const minX=Math.floor(cell.x/16)*16,maxX=minX+15,minZ=Math.floor(cell.z/16)*16,maxZ=minZ+15;
-  const protectedForDig=(b)=>!!b&&b.name!=="barrel"&&isProtectedBlock(b);
-  const lavaNear=(pos)=>[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]].some(d=>blockName(pos.offset(d[0],d[1],d[2]))==="lava");
-  for(let step=0;step<40&&bot.entity.position.y>targetY;step++){
-    throwIfCancelled(token);
-    const bp=bot.entity.position.floored(); const beforeY=bot.entity.position.y; let moved=false;
-    const toward=[Math.sign(cell.x-bp.x),Math.sign(cell.z-bp.z)];
-    const dirs=[[1,0],[-1,0],[0,1],[0,-1]].sort((a,b)=>(b[0]*toward[0]+b[1]*toward[1])-(a[0]*toward[0]+a[1]*toward[1]));
-    for(const [dx,dz] of dirs){
+// 目的地まで、歩き・はしご・水流エレベーターを使って移動する（チャットの「来て」と同じ仕組み）
+async function travelTo(dest,range,token,{timeoutMs=90000,quick=false}={}){
+  const goal={type:'goto',...dest,quick}, deadline=Date.now()+timeoutMs;
+  try{
+    while(Date.now()<deadline){
       throwIfCancelled(token);
-      const tx=bp.x+dx,tz=bp.z+dz;
-      if(tx<minX-1||tx>maxX+1||tz<minZ-1||tz>maxZ+1) continue;
-      const below=bot.blockAt(new Vec3(tx,bp.y-2,tz));
-      if(!below||below.boundingBox!=="block"||below.name==="lava") continue;
-      const positions=[new Vec3(tx,bp.y+1,tz),new Vec3(tx,bp.y,tz),new Vec3(tx,bp.y-1,tz)];
-      let bad=false;
-      for(const pos of positions){
-        const b=bot.blockAt(pos);
-        if(!b||protectedForDig(b)||b.name==="lava"||lavaNear(pos)){ bad=true; break; }
-      }
-      if(bad) continue;
-      try{
-        for(const pos of positions){
-          const b=bot.blockAt(pos);
-          if(b&&!["air","cave_air","water"].includes(b.name)){
-            await equipToolFor(b);
-            await bot.lookAt(pos.offset(0.5,0.5,0.5),true).catch(()=>{});
-            await safeDig(b,token);
-            apEvent("chunk-dig-descend-dig",b.name+" at "+pos.x+","+pos.y+","+pos.z);
-          }
-        }
-      }catch(e){ throwIfCancelled(token); apEvent("chunk-dig-descend-fail",tx+","+bp.y+","+tz+" "+String(e.message||e)); continue; }
-      try{ await gotoPos(tx+0.5,bp.y-1,tz+0.5,0.45,5000,token); }catch(e){ throwIfCancelled(token); }
-      clearControls();
-      if(bot.entity.position.y<=beforeY-0.8){ moved=true; break; }
-      directMoveToward(new Vec3(tx+0.5,bp.y-1,tz+0.5),false);
-      await new Promise(r=>setTimeout(r,900)); clearControls();
-      if(bot.entity.position.y<=beforeY-0.8){ moved=true; break; }
+      const p=bot.entity.position;
+      if(!goal.ride&&Math.hypot(p.x-dest.x,p.z-dest.z)<=range&&Math.abs(p.y-dest.y)<1) return true;
+      if(!advanceGoto(goal,dest,range)) return false;
+      await new Promise(r=>setTimeout(r,100));
     }
-    apEvent("chunk-dig-descend-stair","y "+beforeY.toFixed(1)+"->"+bot.entity.position.y.toFixed(1)+" target "+targetY);
-    if(!moved) return false;
-  }
-  return bot.entity.position.y<=targetY+1;
+    return false;
+  } finally { haltPath(); clearControls(); }
 }
 
-
-async function chunkDigBridgeToward(token,cell){
-  if(!bot.entity?.position) return false;
-  const startDist=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5));
-  const passable=n=>['air','cave_air'].includes(n);
-  const lavaNear=pos=>[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]].some(d=>blockName(pos.offset(d[0],d[1],d[2]))==='lava');
-  for(let step=0;step<40;step++){
+// ===== 階段（足場は1個も置かない。掘り残すか、岩を削って作る） =====
+const FALLING_BLOCK=/(^|_)(sand|gravel)$|concrete_powder$|anvil$/;
+const NEIGHBOURS=[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]];
+let keptStairs=new Set((chunkDigLoadState()?.stairs||[]).map(c=>scaffoldKey(c.x,c.y,c.z))); // 掘り残す段。どの処理からも掘らない
+function firmFloor(x,y,z){
+  const b=bot.blockAt(new Vec3(x,y,z));
+  return !!b&&b.boundingBox==='block'&&!FALLING_BLOCK.test(b.name)&&!['ladder','magma_block','cactus'].includes(b.name);
+}
+// すでに空いているか、水や溶岩を呼び込まずに掘れるか
+function canCarve(x,y,z){
+  const pos=new Vec3(x,y,z), b=bot.blockAt(pos); if(!b) return false;
+  if(b.boundingBox==='empty') return !isWaterName(b.name)&&b.name!=='lava';
+  if(b.diggable===false||keptStairs.has(scaffoldKey(x,y,z))||isProtectedBlock(b)) return false;
+  return !NEIGHBOURS.some(([dx,dy,dz])=>{ const n=blockName(pos.offset(dx,dy,dz)); return n==='lava'||isWaterName(n); });
+}
+// 足の位置 (x,y,z) を階段の1段にできるか。床が動かない岩で、頭上まで3マス空けられること
+function stepOk(x,y,z){ return firmFloor(x,y-1,z)&&[0,1,2].every(d=>canCarve(x,y+d,z))&&!FALLING_BLOCK.test(blockName(new Vec3(x,y+3,z))); }
+// 1段ずつ上がる(dy=1)・下がる(dy=-1)道を探し、足の位置の並びを返す。まっすぐを優先し、だめなら右、左へ曲がる。
+// done() まで届かなければ、いちばん長く伸びた道を complete=false で返す
+function planSteps({starts,dy,allowed,ok,done,used=[]}){
+  const heights=new Map(), checked=new Map(), dead=new Set(), path=[]; let best=[];
+  const column=(x,z)=>{ const k=x+','+z; if(!heights.has(k)) heights.set(k,[]); return heights.get(k); };
+  const usable=(x,y,z)=>{ const k=scaffoldKey(x,y,z); if(!checked.has(k)) checked.set(k,allowed(x,z,y)&&ok(x,y,z)); return checked.get(k); };
+  for(const c of used) column(c.x,c.z).push(c.y);
+  const visit=(x,y,z,dir)=>{
+    const id=scaffoldKey(x,y,z)+'/'+dir;
+    // 同じ列を使い回すのは4段以上離れてから（頭上が足りなくなるため）
+    if(dead.has(id)||path.length>=120||!usable(x,y,z)||column(x,z).some(h=>Math.abs(h-y)<4)){ dead.add(id); return false; }
+    path.push({x,y,z}); column(x,z).push(y);
+    if(path.length>best.length) best=[...path];
+    if(done(x,y,z)) return true;
+    const [dx,dz]=dir;
+    if([dir,[-dz,dx],[dz,-dx]].some(d=>visit(x+d[0],y+dy,z+d[1],d))) return true;
+    path.pop(); column(x,z).pop(); dead.add(id); return false;
+  };
+  for(const s of starts) for(const d of s.dirs) if(visit(s.x,s.y,s.z,d)) return {path,complete:true};
+  return {path:best,complete:false};
+}
+async function digIfSolid(x,y,z,token){
+  const b=bot.blockAt(new Vec3(x,y,z)); if(b?.boundingBox==='empty') return;
+  if(!canCarve(x,y,z)) throw new Error('unsafe to dig '+x+','+y+','+z);
+  await equipToolFor(b); await bot.lookAt(b.position.offset(0.5,0.5,0.5),true).catch(()=>{}); await safeDig(b,token);
+}
+// 計画した段を、じゃまな岩だけ削りながら1段ずつ進む
+async function carveAlong(path,token){
+  for(const c of path){
     throwIfCancelled(token);
-    if(bot.food<=14){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-existing-route-eat',r.ate+' food '+bot.food); }
-    const bp=bot.entity.position.floored();
-    const dist=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5));
-    if(dist<=3.5) break;
-    const dx=cell.x-bp.x,dz=cell.z-bp.z;
-    const dirs=[[1,0],[-1,0],[0,1],[0,-1]].sort((a,b)=>(b[0]*Math.sign(dx)+b[1]*Math.sign(dz))-(a[0]*Math.sign(dx)+a[1]*Math.sign(dz)));
-    let moved=false;
-    for(const [mx,mz] of dirs){
-      if(!mx&&!mz) continue;
-      throwIfCancelled(token);
-      const tx=bp.x+mx,tz=bp.z+mz;
-      const feet=new Vec3(tx,bp.y,tz),head=new Vec3(tx,bp.y+1,tz),floor=new Vec3(tx,bp.y-1,tz);
-      const fb=bot.blockAt(floor);
-      if(!fb||fb.boundingBox!=='block'||['lava','water','bubble_column'].includes(fb.name)) continue;
-      if(fb.name!=='barrel'&&isProtectedBlock(fb)) continue;
-      if(lavaNear(floor)) continue;
-      if(!passable(blockName(feet))||!passable(blockName(head))) continue;
-      const before={x:bot.entity.position.x,y:bot.entity.position.y,z:bot.entity.position.z};
-      const beforeDist=Math.hypot(before.x-(cell.x+0.5),before.z-(cell.z+0.5));
-      try{ await gotoPos(tx+0.5,bp.y,tz+0.5,0.45,2500,token); }catch(e){ throwIfCancelled(token); }
-      clearControls();
-      const closer=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5))<beforeDist-0.3&&bot.entity.position.y>=before.y-1.2;
-      if(closer){ moved=true; break; }
-      if(Math.hypot(bot.entity.position.x-before.x,bot.entity.position.z-before.z)>2.5||bot.entity.position.y<before.y-1.2){
-        apEvent('chunk-dig-existing-route-abort','routed away/fell pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
-        return false;
-      }
-      directMoveToward(new Vec3(tx+0.5,bp.y,tz+0.5),false);
-      await new Promise(r=>setTimeout(r,700)); clearControls();
-      if(Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5))<beforeDist-0.3&&bot.entity.position.y>=before.y-1.2){ moved=true; break; }
-    }
-    apEvent('chunk-dig-existing-route','dist '+dist.toFixed(1)+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
-    if(moved) await cleanupScaffolds(token,{limit:8,olderThanMs:0,cell,reason:'existing-route-crossed'}).catch(e=>{throwIfCancelled(token);});
-    if(!moved) break;
+    if(bot.food<=14) await eatBest().catch(()=>{});
+    const p=standCell();
+    if(c.y>p.y) await digIfSolid(p.x,p.y+2,p.z,token); // 登る時は自分の頭上も空ける
+    for(const d of [2,1,0]) await digIfSolid(c.x,c.y+d,c.z,token);
+    await gotoPos(c.x+0.5,c.y,c.z+0.5,0.5,6000,token); recordOpt('carvedStep');
   }
-  const endDist=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5));
-  return Math.abs(bot.entity.position.y-(cell.y+1))<=4 && (endDist<=4.2||endDist<startDist-1);
+}
+function insideBox(box,x,z){ return x>=box.xMin&&x<=box.xMax&&z>=box.zMin&&z<=box.zMax; }
+// 穴の外周。margin=0 は内側の壁ぎわ、1 は穴のすぐ外
+function ringCells(box,margin){
+  const x0=box.xMin-margin,x1=box.xMax+margin,z0=box.zMin-margin,z1=box.zMax+margin, out=[];
+  for(let x=x0;x<=x1;x++) for(let z=z0;z<=z1;z++) if(x===x0||x===x1||z===z0||z===z1) out.push([x,z]);
+  return out;
+}
+// 1層に1個だけ掘らずに残し、壁ぎわを回りながら降りるらせん階段にする。
+// 前の4層の続きから伸ばし、行き止まりにならないよう6層先まで見て決める
+function planStairs(box,yTop,yBottom,previous=[]){
+  const stairs=previous.filter(c=>{ const b=bot.blockAt(new Vec3(c.x,c.y,c.z)); return !b||b.boundingBox==='block'; });
+  const ok=(x,y,z)=>firmFloor(x,y-1,z)&&!NEIGHBOURS.some(([dx,dy,dz])=>blockName(new Vec3(x+dx,y-1+dy,z+dz))==='lava');
+  const rim=(x,z)=>Math.min(x-box.xMin,box.xMax-x,z-box.zMin,box.zMax-z);
+  const walled=(x,z,y)=>SIDES.every(([dx,dz])=>insideBox(box,x+dx,z+dz)||(firmFloor(x+dx,y-1,z+dz)&&firmFloor(x+dx,y,z+dz)));
+  const nearWall=(x,z,y)=>insideBox(box,x,z)&&rim(x,z)<=1&&walled(x,z,y), anywhere=(x,z)=>insideBox(box,x,z);
+  const p=bot.entity.position;
+  const edge=ringCells(box,0).sort((a,b)=>Math.hypot(a[0]-p.x,a[1]-p.z)-Math.hypot(b[0]-p.x,b[1]-p.z));
+  for(let y=Math.min(yTop,(stairs.at(-1)?.y??Infinity)-1);y>=yBottom;){
+    const tail=stairs.at(-1), before=stairs.at(-2);
+    const turns=([dx,dz])=>before&&(dx!==tail.x-before.x||dz!==tail.z-before.z)?1:0;
+    const options=[edge.map(([x,z])=>({x,y:y+1,z,dirs:SIDES.filter(([dx,dz])=>anywhere(x+dx,z+dz)).sort((a,b)=>rim(x+a[0],z+a[1])-rim(x+b[0],z+b[1]))}))];
+    if(tail&&tail.y===y+1) options.unshift([...SIDES].sort((a,b)=>turns(a)-turns(b)).map(d=>({x:tail.x+d[0],y:y+1,z:tail.z+d[1],dirs:[d]})));
+    const used=stairs.slice(-80).map(c=>({...c,y:c.y+1})), done=(_x,feet)=>feet<=yBottom-5; let best=[];
+    for(const starts of options){
+      for(const allowed of [nearWall,anywhere]){
+        const r=planSteps({starts,dy:-1,allowed,ok,done,used});
+        if(r.path.length>best.length) best=r.path;
+        if(r.complete) break;
+      }
+      if(best.length>y-yBottom) break; // この4層ぶんはつながった
+    }
+    const added=best.map(c=>({x:c.x,y:c.y-1,z:c.z})).filter(c=>c.y>=yBottom);
+    if(tail&&(!added.length||tail.y!==y+1||Math.abs(added[0].x-tail.x)+Math.abs(added[0].z-tail.z)!==1)) apEvent('dig-stairs-gap','y '+y);
+    if(!added.length){ y--; continue; }
+    stairs.push(...added); y=added.at(-1).y-1;
+  }
+  return stairs;
+}
+// 掘り残した階段の上端（なければ掘っている層）から地上まで、穴のすぐ外の壁に作る階段。下から上の順
+function planSurfaceStairs(box,stairs,level){
+  const outer={xMin:box.xMin-1,xMax:box.xMax+1,zMin:box.zMin-1,zMax:box.zMax+1};
+  const inRing=(x,z)=>insideBox(outer,x,z)&&!insideBox(box,x,z);
+  const along=(x,z)=>SIDES.filter(([dx,dz])=>inRing(x+dx,z+dz));
+  const open=(x,y,z)=>{ const b=bot.blockAt(new Vec3(x,y,z)); return !!b&&(b.boundingBox==='empty'||/_leaves$/.test(b.name)); };
+  const surface=(x,y,z)=>canStand(x,y,z)&&Array.from({length:16},(_,k)=>open(x,y+2+k,z)).every(Boolean)&&SIDES.some(([dx,dz])=>!insideBox(outer,x+dx,z+dz)&&[0,1,-1].some(d=>canStand(x+dx,y+d,z+dz)));
+  const starts=[], top=stairs[0];
+  if(top) for(const [dx,dz] of SIDES) if(inRing(top.x+dx,top.z+dz)) for(const y of [top.y+2,top.y+1]) starts.push({x:top.x+dx,y,z:top.z+dz,dirs:along(top.x+dx,top.z+dz)});
+  const p=bot.entity.position, near=ringCells(box,1).filter(([x,z])=>SIDES.some(([dx,dz])=>insideBox(box,x+dx,z+dz))).sort((a,b)=>Math.hypot(a[0]-p.x,a[1]-p.z)-Math.hypot(b[0]-p.x,b[1]-p.z));
+  for(const [x,z] of near) starts.push({x,y:level,z,dirs:along(x,z)});
+  const r=planSteps({starts,dy:1,allowed:inRing,ok:stepOk,done:surface});
+  return r.complete?r.path:null;
+}
+// その階段を実際に作る。近い方の端から削り始める
+async function buildSurfaceStairs(token,box,stairs,level){
+  const path=planSurfaceStairs(box,stairs,level); if(!path) throw new Error('壁に階段を通せる場所がありません');
+  const y=bot.entity.position.y, bottom=path[0], top=path.at(-1), center=c=>({x:c.x+0.5,y:c.y,z:c.z+0.5});
+  if(Math.abs(top.y-y)<Math.abs(bottom.y-y)){
+    if(!await travelTo(center(top),0.6,token)) throw new Error('階段の上端まで行けません');
+    await carveAlong([...path].reverse().slice(1),token);
+  } else {
+    const base=SIDES.flatMap(([dx,dz])=>[bottom.y,bottom.y-1].map(by=>({x:bottom.x+dx,y:by,z:bottom.z+dz}))).find(b=>insideBox(box,b.x,b.z)&&canStand(b.x,b.y,b.z));
+    if(!base||!await travelTo(center(base),0.6,token)) throw new Error('階段の下端まで行けません');
+    await carveAlong(path,token);
+  }
+}
+function chunkDigBox(st){ return st.bounds||{xMin:st.chunkX*16,xMax:st.chunkX*16+15,zMin:st.chunkZ*16,zMax:st.chunkZ*16+15}; }
+function openPitSize(st){ const b=chunkDigBox(st); return (b.xMax-b.xMin+1)*(b.zMax-b.zMin+1)*(st.yTop-st.yBottom+1); }
+function chunkDigLevel(st){ const perLayer=openPitSize(st)/(st.yTop-st.yBottom+1); return Math.max(st.yBottom,st.yTop-Math.floor(st.nextIndex/perLayer))+1; }
+// (x,y,z) に立って足元を1個ずつ掘っていくと、最後にどの高さで止まるか。無傷で降りられる所（3マス）までしか落ちない
+function digDownEnd(c,level){
+  let y=c.y;
+  while(y>level&&canCarve(c.x,y-1,c.z)){
+    const drop=[1,2,3].find(d=>solidAt(c.x,y-1-d,c.z)); if(!drop||isWaterName(blockName(new Vec3(c.x,y-1-drop+1,c.z)))) break;
+    y-=drop;
+  }
+  return y;
+}
+// 歩いて行ける足場のうち、いちばん低くまで降りられる所を選び、足元を掘って降りる
+async function digStraightDown(level,token){
+  const from=standCell().y;
+  const best=walkableCells().filter(c=>canStand(c.x,c.y,c.z)).map(c=>({...c,end:digDownEnd(c,level)})).filter(c=>c.end<from).sort((a,b)=>Math.max(a.end,level+3)-Math.max(b.end,level+3)||a.steps-b.steps)[0];
+  if(!best) return false;
+  await gotoPos(best.x+0.5,best.y,best.z+0.5,0.5,15000,token);
+  while(standCell().y>best.end){
+    throwIfCancelled(token);
+    const b=standCell(); await digIfSolid(b.x,b.y-1,b.z,token);
+    for(let i=0;i<20&&(standCell().y===b.y||!bot.entity.onGround);i++) await new Promise(r=>setTimeout(r,100));
+    if(standCell().y===b.y) return false;
+  }
+  return true;
+}
+// 掘る層から高さが外れた時（落ちた・地上にいる）に戻る。
+// 歩き・階段・はしご・水流エレベーターで行けなければ、岩を階段状に削って自分で道を作る。
+async function chunkDigReturnToLayer(token,cell,box,stairs=[]){
+  recordOpt('returnToLayer');
+  const level=cell.y+1, startY=bot.entity.position.y;
+  const spot=()=>standSpots(cell).find(s=>s.y>=cell.y-1);
+  const attempt=async()=>{
+    const ready=bot.entity.position.y>level+3&&planSurfaceStairs(box,stairs,level)?.every(c=>canStand(c.x,c.y,c.z));
+    if(!ready&&spot()&&await travelTo(spot(),0.7,token,{quick:true})) return 'existing route';
+    const p=bot.entity.position, inBox=(x,z)=>insideBox(box,x,z), inside=inBox(Math.floor(p.x),Math.floor(p.z));
+    if(p.y<cell.y){ // 下にいる: これから掘る岩の中を、壁から登る
+      const bases=walkableCells();
+      const starts=bases.filter(b=>canStand(b.x,b.y,b.z)).flatMap(b=>SIDES.filter(([dx,dz])=>inBox(b.x+dx,b.z+dz)).map(d=>({x:b.x+d[0],y:b.y+1,z:b.z+d[1],dirs:[d]})));
+      const plan=planSteps({starts,dy:1,allowed:inBox,ok:stepOk,done:(_x,y)=>y>=level});
+      if(!plan.complete) return null;
+      const first=plan.path[0], base=bases.find(b=>b.y===first.y-1&&Math.abs(b.x-first.x)+Math.abs(b.z-first.z)===1);
+      await gotoPos(base.x+0.5,base.y,base.z+0.5,0.5,20000,token); await carveAlong(plan.path,token);
+    } else if(!inside||p.y>cell.y+12){ // 地上など: 穴のすぐ外の壁に階段を作って降りる。次からは登り道にもなる
+      await buildSurfaceStairs(token,box,stairs,level);
+    } else if(!await digStraightDown(walkableCells(12).length<4?level-4:level,token)) return null; // 穴の中の高い所（前の掘り残しや、細い柱）の上
+    const s=spot(); if(s) await travelTo(s,0.7,token,{timeoutMs:20000,quick:true});
+    return Math.abs(bot.entity.position.y-level)<=3.5?'carved stairs':null;
+  };
+  const how=await attempt().catch(e=>{ throwIfCancelled(token); apEvent('chunk-dig-return-error',String(e.message||e)); return null; });
+  apEvent('chunk-dig-return',`y ${startY.toFixed(1)} -> ${bot.entity.position.y.toFixed(1)} target ${level} ${how||'failed'}`);
+  return !!how;
 }
 
+// 16×16（または指定した範囲）を、上の層から順に平らに掘る。
+// 何が残っているかは、記録ではなく実際のブロックを見て決める。だから中断したり、サーバーに取り消されて
+// 元に戻ったり、ほかの人が手を加えたりしても、掘り残しや二度手間にならない。
 async function chunkDigSkill(sk,token){
   const p=sk.params||{};
-  const chunkX=p.chunkX??0, chunkZ=p.chunkZ??0;
-  const yTop=p.yTop??0, yBottom=p.yBottom??yTop;
-  const maxBlocks=p.maxBlocks||256;
+  const chunkX=p.chunkX??0, chunkZ=p.chunkZ??0, yTop=p.yTop??0, yBottom=p.yBottom??yTop, maxBlocks=p.maxBlocks||256;
   const chestPos=(autopilot.memory?.chunkDigNoChest||fs.existsSync('no_chest.flag'))?null:(p.chest||null);
   const bounds=p.bounds?{
     xMin:Math.min(p.bounds.xMin,p.bounds.xMax),xMax:Math.max(p.bounds.xMin,p.bounds.xMax),
     zMin:Math.min(p.bounds.zMin,p.bounds.zMax),zMax:Math.max(p.bounds.zMin,p.bounds.zMax)
   }:null;
-  const cells=bounds?openPitCells(bounds.xMin,bounds.xMax,bounds.zMin,bounds.zMax,yTop,yBottom):chunkDigCells(chunkX,chunkZ,yTop,yBottom);
+  const box=chunkDigBox({chunkX,chunkZ,bounds}), layers=yTop-yBottom+1;
+  const cells=openPitCells(box.xMin,box.xMax,box.zMin,box.zMax,yTop,yBottom), perLayer=cells.length/layers;
   let st=chunkDigLoadState();
-  const sameJob=st&&st.chunkX===chunkX&&st.chunkZ===chunkZ&&st.yTop===yTop&&st.yBottom===yBottom&&JSON.stringify(st.bounds||null)===JSON.stringify(bounds);
-  if(!sameJob||p.reset) st={chunkX,chunkZ,bounds,yTop,yBottom,nextIndex:0,dug:0,skipped:0,hazards:[],chestTrips:0,startedAt:new Date().toISOString(),runs:0};
+  const samePit=!!st&&st.chunkX===chunkX&&st.chunkZ===chunkZ&&JSON.stringify(st.bounds||null)===JSON.stringify(bounds);
+  if(!samePit||st.yTop!==yTop||st.yBottom!==yBottom||p.reset) st={
+    chunkX,chunkZ,bounds,yTop,yBottom,nextIndex:0,dug:0,skipped:0,hazards:[],chestTrips:0,startedAt:new Date().toISOString(),runs:0,
+    stairs:samePit?(st.stairs||[]).filter(c=>c.y>yTop):[],missed:samePit?(st.missed||[]):[] // 階段と掘り残しは、次の4層に引き継ぐ
+  };
   st.runs=(st.runs||0)+1;
-  const runStart=Date.now(); let dugThisRun=0, skippedThisRun=0, stuck=0, scaffoldRetryIndex=-1, scaffoldRetryCount=0, chestTripCooldownUntil=0, bridgeRetryIndex=-1, bridgeRetryCount=0, fallRecoveryFailures=0;
-  chunkDigRuntime={chunkX,chunkZ,yTop,yBottom,target:null,block:null,phase:'starting',nextIndex:st.nextIndex,total:cells.length,updatedAt:Date.now()};
+  const runStart=Date.now(); let dugThisRun=0, chestTripCooldownUntil=0;
+  const keyOf=c=>scaffoldKey(c.x,c.y,c.z), sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const setRuntime=(phase,cell=null,block=null)=>{ chunkDigRuntime={chunkX,chunkZ,yTop,yBottom,target:cell?{...cell}:null,block,phase,nextIndex:st.nextIndex,total:cells.length,updatedAt:Date.now()}; };
+  const verdict=c=>{
+    const pos=new Vec3(c.x,c.y,c.z), b=bot.blockAt(pos);
+    if(!b) return 'unloaded';
+    if(['air','cave_air','void_air','lava'].includes(b.name)||isWaterName(b.name)) return 'empty';
+    if(keptStairs.has(keyOf(c))) return 'stairs';
+    if(b.name==='bedrock'||['chest','trapped_chest','crafting_table','furnace'].includes(b.name)||b.name.endsWith('_bed')||b.name.endsWith('_door')) return 'protected';
+    if(b.name!=='barrel'&&NEIGHBOURS.some(([dx,dy,dz])=>blockName(pos.offset(dx,dy,dz))==='lava')) return 'lava';
+    return 'dig';
+  };
   const finish=(status,reason)=>{
-    chunkDigRuntime={chunkX,chunkZ,yTop,yBottom,target:cells[Math.min(st.nextIndex,cells.length-1)]||null,block:null,phase:status+': '+reason,nextIndex:st.nextIndex,total:cells.length,updatedAt:Date.now()};
-    st.lastRunSec=Math.round((Date.now()-runStart)/1000);
-    st.lastDugThisRun=dugThisRun; st.lastSkippedThisRun=skippedThisRun;
-    st.complete=st.nextIndex>=cells.length;
-    chunkDigSaveState(st);
-    sk.status=status; sk.reason=reason;
-    sk.progress=Math.min(1,st.nextIndex/Math.max(1,cells.length));
-    sk.detail=JSON.stringify({chunk:[chunkX,chunkZ],bounds,y:[yTop,yBottom],nextIndex:st.nextIndex,total:cells.length,dug:st.dug,skipped:st.skipped,dugThisRun,skippedThisRun,chestTrips:st.chestTrips,complete:st.complete,sec:st.lastRunSec,optFailures:optMetrics.failures,blocksPerMin:st.lastRunSec?Math.round(dugThisRun/st.lastRunSec*600)/10:0});
+    // スキップ数は「終わった範囲に残っている石の数」（溶岩の隣や保護されたものも含む）。空洞は数えない
+    st.skipped=cells.slice(0,st.nextIndex).filter(c=>['dig','lava','protected'].includes(verdict(c))).length;
+    st.lastRunSec=Math.round((Date.now()-runStart)/1000); st.lastDugThisRun=dugThisRun;
+    st.complete=st.nextIndex>=cells.length&&!st.recheck;
+    setRuntime(status+': '+reason); chunkDigSaveState(st);
+    sk.status=status; sk.reason=reason; sk.progress=Math.min(1,st.nextIndex/cells.length);
+    sk.detail=JSON.stringify({chunk:[chunkX,chunkZ],bounds,y:[yTop,yBottom],nextIndex:st.nextIndex,total:cells.length,dug:st.dug,skipped:st.skipped,dugThisRun,chestTrips:st.chestTrips,complete:st.complete,sec:st.lastRunSec,optFailures:optMetrics.failures,blocksPerMin:st.lastRunSec?Math.round(dugThisRun/st.lastRunSec*600)/10:0});
     decisionLog('chunk-dig',sk.detail+' '+reason);
   };
-  chunkDigSaveState(st);
-  await cleanupScaffolds(token,{limit:24,olderThanMs:0,reason:'start-no-scaffold'}).catch(e=>{throwIfCancelled(token);});
-  while(st.nextIndex<cells.length&&dugThisRun<maxBlocks){
-    throwIfCancelled(token);
-    // Batch-skip cells that need no movement at all (air/fluid/bedrock/
-    // protected/lava-adjacent) without the full per-cell overhead.
-    {
-      let batch=0;
-      while(st.nextIndex<cells.length&&batch<256){
-        const pc=cells[st.nextIndex]; const pb=bot.blockAt(new Vec3(pc.x,pc.y,pc.z));
-        if(!pb) break;
-        if(['air','cave_air','water','lava'].includes(pb.name)){ recordOpt('digSkip:empty'); }
-        else if(pb.name==='bedrock'||['chest','trapped_chest','crafting_table','furnace'].includes(pb.name)||pb.name.endsWith('_bed')||pb.name.endsWith('_door')){ recordOpt('digSkip:protected'); recordOptFailure('hazard protected'); }
-        else {
-          let lavaAdj=false;
-          for(const [dx,dy,dz] of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]]){
-            if(blockName(new Vec3(pc.x+dx,pc.y+dy,pc.z+dz))==='lava'){ lavaAdj=true; break; }
-          }
-          if(lavaAdj&&pb.name!=='barrel'){ recordOpt('digSkip:lava'); recordOptFailure('hazard lava'); }
-          else break;
-        }
-        st.nextIndex++; st.skipped++; skippedThisRun++; batch++;
-      }
-      if(batch){ if(st.nextIndex%32<batch) chunkDigSaveState(st); continue; }
-    }
-    if(bot.entity.position.y<=yBottom-2){ const recovered=await chunkDigFallRecovery(token,yBottom+1); if(!recovered){ fallRecoveryFailures++; apEvent("chunk-dig-fall-recovery-incomplete","y "+bot.entity.position.y.toFixed(1)+' failures '+fallRecoveryFailures+' no-scaffold water/ladder/existing terrain only'); chunkDigSaveState(st); if(fallRecoveryFailures>=3){ try{ recordException('no-scaffold-recovery-incomplete','major',{y:bot.entity.position.y,targetY:yBottom+1,chunk:[chunkX,chunkZ],nextIndex:st.nextIndex},{key:'no-scaffold-recovery',cooldownMs:3600000}); }catch(_){} finish('failed','no-scaffold recovery incomplete: water/ladder/existing terrain could not return to layer'); return; } await new Promise(r=>setTimeout(r,1000)); continue; } fallRecoveryFailures=0; }
-    const cell=cells[st.nextIndex];
-    const pos=new Vec3(cell.x,cell.y,cell.z);
-    const block=bot.blockAt(pos);
-    chunkDigRuntime={chunkX,chunkZ,yTop,yBottom,target:{...cell},block:block?.name||null,phase:'checking-target',nextIndex:st.nextIndex,total:cells.length,updatedAt:Date.now()};
-    if(!block){ apEvent("chunk-dig-unloaded-cell",cell.x+","+cell.y+","+cell.z+" pos "+bot.entity.position.x.toFixed(1)+","+bot.entity.position.y.toFixed(1)+","+bot.entity.position.z.toFixed(1)); await new Promise(r=>setTimeout(r,3000)); continue; }
-    if(['air','cave_air','water','lava'].includes(block.name)){ st.nextIndex++; st.skipped++; skippedThisRun++; if(st.nextIndex%32===0) chunkDigSaveState(st); continue; }
-    // hazards / protected
-    let hazard=null;
-    for(const [dx,dy,dz] of [[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[0,1,0],[0,-1,0]]){
-      const n=blockName(pos.offset(dx,dy,dz));
-      if(n==='lava'){ hazard=n; break; }
-    }
-    const barrelAllowed=block.name==='barrel'&&hazard!=='lava'; if((hazard&&!barrelAllowed)||block.name==='bedrock'||['chest','trapped_chest','crafting_table','furnace'].includes(block.name)||block.name.endsWith('_bed')||block.name.endsWith('_door')){
-      st.hazards=[...(st.hazards||[]),{...cell,block:block.name,hazard:hazard||'protected'}].slice(-50);
-      st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st); continue;
-    }
-    // hostile check: retreat to chest / stop with resume state
-    const threat=nearestThreat();
-    if(threat&&threat.position.distanceTo(bot.entity.position)<=6){
-      const dist=threat.position.distanceTo(bot.entity.position);
+
+  // 1個掘る前の身の回りのこと。続けられない時は理由を、やり直す時は 'again' を返す
+  const upkeep=async()=>{
+    const threat=nearestThreat(), dist=threat?threat.position.distanceTo(bot.entity.position):Infinity;
+    if(dist<=6){
       apEvent('chunk-dig-defense',threat.name+' dist '+dist.toFixed(1)+' hp '+bot.health);
       try{
         await bot.lookAt(threat.position.offset(0,1.2,0),true);
         if(dist<=4.5){ try{ bot.attack(threat); }catch(_){ try{bot.swingArm('right');}catch(__){} } }
-        await new Promise(r=>setTimeout(r,650));
-        clearControls();
+        await sleep(650); clearControls();
       }catch(e){ throwIfCancelled(token); }
       if(bot.health<=10){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-eat-low-hp',r.ate+' hp '+bot.health+' food '+bot.food); }
-      if(bot.health<=6){
-        chunkDigSaveState(st);
-        finish('failed','hostile nearby and low hp: '+threat.name+' hp '+bot.health+' (resume state saved)');
-        return;
-      }
-      continue;
+      return bot.health<=6?'hostile nearby and low hp: '+threat.name+' hp '+bot.health+' (resume state saved)':'again';
     }
-    // eat
     if(bot.food<=14){ const r=await eatBest().catch(e=>({ok:false,error:String(e.message||e)})); if(r.ok) apEvent('chunk-dig-eat',r.ate+' food '+bot.food); }
-    // inventory full -> chest trip
-    const empty=bot.inventory.emptySlotCount?bot.inventory.emptySlotCount():9;
     let forceDeposit=false;
     try{ if(fs.existsSync('force_deposit.json')){ forceDeposit=true; fs.unlinkSync('force_deposit.json'); } }catch(_){}
-    if((forceDeposit||empty<=2)&&chestPos&&Date.now()>=chestTripCooldownUntil){
-      if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'chest-trip',updatedAt:Date.now()});
+    if((forceDeposit||bot.inventory.emptySlotCount()<=2)&&chestPos&&Date.now()>=chestTripCooldownUntil){
       const r=await chunkDigChestTrip(chestPos,token,'inventory-full');
       st.chestTrips++; chunkDigSaveState(st);
       if(!r.ok){
@@ -4628,173 +4716,132 @@ async function chunkDigSkill(sk,token){
         apEvent(chestFull?'chunk-dig-chest-full-continue':'chunk-dig-chest-failed-continue','deposit failed; continue digging with full inventory: '+r.error);
       }
     }
-    // tool check / swap
     let pick=chunkDigPickaxe();
     if((!pick||pick.remaining<=10)&&chestPos){
       const r=await chunkDigChestTrip(chestPos,token,'pickaxe-swap');
-      st.chestTrips++; chunkDigSaveState(st);
-      pick=chunkDigPickaxe();
-      if(!r.ok||!pick||pick.remaining<=10){ finish('failed','no usable pickaxe (chest swap failed)'); return; }
+      st.chestTrips++; chunkDigSaveState(st); pick=chunkDigPickaxe();
+      if(!r.ok||!pick||pick.remaining<=10) return 'no usable pickaxe (chest swap failed)';
     }
-    if(!pick){ finish('failed','no pickaxe'); return; }
-    // move adjacent (stand on same layer surface, dig from side; never dig own floor)
-    const center=pos.offset(0.5,0.5,0.5);
-    if(bot.entity.position.y<=cell.y-2){ const recovered=await chunkDigFallRecovery(token,cell.y+1).catch(e=>{throwIfCancelled(token);return false;}); apEvent("chunk-dig-below-cell-recovery",String(recovered)+" y "+bot.entity.position.y.toFixed(1)+" target "+(cell.y+1)); }
-    const horizToCell=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5));
-    if(horizToCell>8&&bot.entity.position.x>chunkX*16+15&&bot.entity.position.y>cell.y+9){
-      // Bot is east of the west pit (usually in the east water column).
-      // Bridging at layer height across the open east pit fails placement in
-      // bubble water and skips solid cells. Go up the water elevator, walk
-      // on the surface to above the west chunk, then descend on scaffold.
-      if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'surface-route-to-cell',updatedAt:Date.now()});
-      if(bot.entity.position.y<63){
-        const wr=await waterVerticalMove(64,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
-        apEvent('chunk-dig-surface-water',JSON.stringify(wr)+' y '+bot.entity.position.y.toFixed(1));
+    return pick?null:'no pickaxe';
+  };
+
+  // 立ち位置を変えて、cell に手が届くようにする
+  let roughUntil=0, walkable={key:'',steps:null};
+  const reachCell=async(cell,next)=>{
+    const cellOf=s=>({x:Math.floor(s.x),y:s.y,z:Math.floor(s.z)}); let spots=standSpots(cell,next);
+    // 道のない所へ何度も行こうとしないよう、歩いて行ける範囲を先に調べて絞る。重めなので、一度失敗してから1分間だけ使う
+    const keepWalkable=()=>{
+      const key=keyOf(standCell())+'/'+dugThisRun; // 動いても掘ってもいなければ、前の答えを使い回す
+      if(walkable.key!==key) walkable={key,steps:new Map(walkableCells().map(c=>[keyOf(c),c.steps]))};
+      spots=spots.map(s=>{ const n=walkable.steps.get(keyOf(cellOf(s))); return n===undefined?null:{...s,dist:n,cost:s.cost-s.dist+n}; }).filter(Boolean).sort((a,b)=>a.cost-b.cost);
+    };
+    if(spots.length&&Date.now()<roughUntil) keepWalkable();
+    for(let tries=0,looked=0;tries<3&&looked<12&&spots.length;looked++){
+      const s=spots.shift(); if(!keepsFooting(cellOf(s),cell)) continue;
+      throwIfCancelled(token); tries++;
+      try{ await gotoPos(s.x,s.y,s.z,0.7,Math.min(12000,3000+Math.round(s.dist*500)),token); }
+      catch(e){ throwIfCancelled(token); if(Date.now()>=roughUntil) keepWalkable(); roughUntil=Date.now()+60000; }
+      if(canDigNow(cell)) return true;
+    }
+    return false;
+  };
+
+  const missed=[], gaveUp=new Set(), dugOnce=new Set(), attempts=new Map();
+  let returnFails=0;
+  const giveUp=(c,why,quiet)=>{
+    gaveUp.add(keyOf(c)); if(!missed.includes(c)) missed.push(c);
+    recordOpt('digSkip:'+why); if(!quiet){ recordOptFailure(why); apEvent('chunk-dig-skip',why+' '+keyOf(c)); }
+  };
+  // list に残っているブロックを、手が届く所からまとめて掘る。最後まで終わったら null、途中でやめる時は理由を返す
+  const digAll=async(list,base=null)=>{ // base: この層の先頭の番号。拾い直しの時は null
+    let todo=null, waits=0, unreachable=0;
+    while(true){
+      throwIfCancelled(token);
+      if(dugThisRun>=maxBlocks) return 'maxBlocks';
+      if(!todo){
+        const unloaded=list.find(c=>verdict(c)==='unloaded');
+        if(unloaded){ if(++waits>3) return 'dig area is not loaded; the bot is too far away'; setRuntime('waiting-for-chunk',unloaded); await sleep(3000); continue; }
+        todo=list.filter(c=>!gaveUp.has(keyOf(c))&&verdict(c)==='dig'); waits=0;
       }
-      if(bot.entity.position.y>=60){
-        const northWaypoints=[[-186,66,255],[-194,66,255],[-200,66,255]];
-        for(const [wx,wy,wz] of northWaypoints){
-          throwIfCancelled(token);
-          if(bot.entity.position.x<=wx+1&&wz===255) continue;
-          if(Math.hypot(bot.entity.position.x-wx,bot.entity.position.z-wz)<1.5) continue;
-          try{ await gotoPos(wx,wy,wz,0.8,15000,token); }catch(e){ throwIfCancelled(token); apEvent('chunk-dig-surface-north-fail',wx+','+wy+','+wz+' '+String(e.message||e)); }
-          apEvent('chunk-dig-surface-north',wx+','+wy+','+wz+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
-          if(bot.entity.position.y<60) break;
+      if(base!==null) st.nextIndex=base+perLayer-todo.length;
+      st.skipped=missed.length;
+      sk.progress=Math.min(1,st.nextIndex/cells.length); sk.detail='chunk dig '+st.nextIndex+'/'+cells.length+' dug '+st.dug;
+      if(!todo.length) return null;
+      const stop=await upkeep(); if(stop==='again') continue; if(stop) return stop;
+
+      // いま手が届くマスは、順番より先でも掘る。1か所に立って20マス前後をまとめて掘れる。前に届かなかったマスも、届くようになっていれば掘る
+      const next=todo.slice(0,40), target=missed.find(c=>digReach(c)&&verdict(c)==='dig'&&canDigNow(c))||next.find(canDigNow);
+      if(!target){
+        const cell=todo[0], b=bot.entity.position; todo=null;
+        const off=Math.hypot(Math.max(box.xMin-b.x,0,b.x-box.xMax-1),Math.max(box.zMin-b.z,0,b.z-box.zMax-1));
+        // 層から外れていたら、まず戻る。1マスずつ飛ばして進むと、層を丸ごと失う
+        if(base!==null&&(Math.abs(b.y-(cell.y+1))>3.5||off>4||(unreachable>=2&&(b.y<cell.y-0.8||walkableCells(12).length<4)))){
+          if(++returnFails>3){
+            try{ recordException('no-scaffold-recovery-incomplete','major',{y:b.y,targetY:cell.y+1,chunk:[chunkX,chunkZ],nextIndex:st.nextIndex},{key:'no-scaffold-recovery',cooldownMs:3600000}); }catch(_){}
+            return 'cannot get back to the dig layer';
+          }
+          setRuntime('return-to-layer',cell);
+          if(await chunkDigReturnToLayer(token,cell,box,st.stairs)) unreachable=0;
+          continue;
         }
-      }
-      if(bot.entity.position.y>=60&&bot.entity.position.x>chunkX*16+8){
-        const bridged=await chunkDigBridgeToward(token,{x:chunkX*16+8,y:Math.floor(bot.entity.position.y)-1,z:chunkZ*16}).catch(e=>{throwIfCancelled(token);return false;});
-        apEvent('chunk-dig-surface-bridge',String(bridged)+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
-      }
-      const stages=[[chunkX*16+8.5,chunkZ*16-0.5]];
-      for(const [stageX,stageZ] of stages){
-        if(bot.entity.position.y<=cell.y+9||bot.entity.position.y<60) break;
-        try{ await gotoPos(stageX,66,stageZ,1.2,30000,token); }catch(e){ throwIfCancelled(token); apEvent('chunk-dig-surface-goto-fail',String(e.message||e)); }
-        clearControls();
-        apEvent('chunk-dig-surface-stage','pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1)+' stage '+stageX+',66,'+stageZ);
-        if(bot.entity.position.y>cell.y+9){
-          let descended=await chunkDigDescendStair(token,cell.y+1,cell).catch(e=>{throwIfCancelled(token);return false;});
-          apEvent('chunk-dig-surface-descend-existing-result',String(descended)+' y '+bot.entity.position.y.toFixed(1)+' target '+(cell.y+1));
-          if(descended||bot.entity.position.y<=cell.y+9) break;
-        }
-      }
-      if(bot.entity.position.y>cell.y+9){ apEvent('chunk-dig-skip','surface-descend-failed '+cell.x+','+cell.y+','+cell.z+' y '+bot.entity.position.y.toFixed(1)); st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st); continue; }
-      if(Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5))>8&&bot.entity.position.x>chunkX*16+15){
-        apEvent('chunk-dig-surface-retry','cell '+cell.x+','+cell.y+','+cell.z+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
-        await new Promise(r=>setTimeout(r,1000));
+        setRuntime('moving',cell);
+        if(await reachCell(cell,next)) unreachable=0; else { unreachable++; giveUp(cell,'unreachable',base===null); await sleep(0); }
         continue;
       }
-    }else if(bot.entity.position.y>cell.y+9&&horizToCell<32){
-      // Above the pit near the cell (e.g. just deposited at the upper chest):
-      // descend on scaffold toward the cell instead of detouring to the east
-      // water column, which dropped the bot back to the pit bottom.
-      if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'descend-to-cell',updatedAt:Date.now()});
-      const wr=await waterVerticalMove(cell.y+1,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
-      apEvent('chunk-dig-descend-water',JSON.stringify(wr)+' y '+bot.entity.position.y.toFixed(1)+' target '+(cell.y+1));
-      if(bot.entity.position.y>cell.y+1){
-        const descended=await chunkDigDescendStair(token,cell.y+1,cell).catch(e=>{throwIfCancelled(token);return false;});
-        apEvent('chunk-dig-descend-result',String(descended)+' y '+bot.entity.position.y.toFixed(1)+' target '+(cell.y+1));
-      }
-    }else if(Math.abs(cell.y-bot.entity.position.y)>4){
-      if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'water-vertical-to-cell',updatedAt:Date.now()});
-      const wr=await waterVerticalMove(cell.y+1,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
-      apEvent('chunk-dig-water-to-cell',JSON.stringify(wr));
-      if(bot.entity.position.y>cell.y+1){
-        let descended=await chunkDigDescendStair(token,cell.y+1,cell).catch(e=>{throwIfCancelled(token);return false;});
-        apEvent('chunk-dig-descend-result',String(descended)+' y '+bot.entity.position.y.toFixed(1)+' target '+(cell.y+1));
-      }
+
+      const k=keyOf(target), pos=new Vec3(target.x,target.y,target.z), block=bot.blockAt(pos);
+      setRuntime('digging',target,block.name); unreachable=0; returnFails=0;
+      attempts.set(k,(attempts.get(k)||0)+1);
+      try{
+        await equipToolFor(block);
+        await bot.lookAt(pos.offset(0.5,0.5,0.5),true);
+        await safeDig(block,token);
+      }catch(e){ throwIfCancelled(token); apEvent('chunk-dig-fail',k+' '+block.name+' '+String(e.message||e)); }
+      if(cfg.digPauseMs) await sleep(cfg.digPauseMs);
+      if(['air','cave_air'].includes(blockName(pos))&&!dugOnce.has(k)){ dugOnce.add(k); st.dug++; dugThisRun++; recordOpt('digDug'); }
+      else { recordOpt('digAgain'); if(attempts.get(k)>=4&&!gaveUp.has(k)) giveUp(target,'refused',base===null); } // 何度掘っても元に戻る（保護された土地など）
+      if(missed.includes(target)) missed.splice(missed.indexOf(target),1);
+      todo=attempts.size%4?todo.filter(c=>c!==target):null; // 4個ごとに数え直し、取り消されて戻ったマスを拾う
+      if(dugThisRun%32===0){ chunkDigSaveState(st); if(bot.inventory.emptySlotCount()>0) await pickupNearby(token).catch(e=>{throwIfCancelled(token);}); } // 満杯の時は拾いに行かない
+      if(dugThisRun%16===0) await cleanupScaffolds(token,{limit:4,olderThanMs:0,cell:next[1]||target,reason:'periodic-no-scaffold'}).catch(e=>{throwIfCancelled(token);});
     }
-    // Far from the cell at layer height (e.g. east water column): bridge across
-    // the pit first instead of pathfinding stands across open air and falling.
-    if(Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5))>6&&Math.abs(bot.entity.position.y-(cell.y+1))<=4){
-      if(chunkDigRuntime) Object.assign(chunkDigRuntime,{phase:'existing-route-to-cell',updatedAt:Date.now()});
-      const bridged=await chunkDigBridgeToward(token,cell).catch(e=>{throwIfCancelled(token);return false;});
-      apEvent('chunk-dig-existing-route-to-cell',String(bridged)+' pos '+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
-      if(!bridged){ if(bridgeRetryIndex!==st.nextIndex){bridgeRetryIndex=st.nextIndex;bridgeRetryCount=0;} bridgeRetryCount++; if(bridgeRetryCount>=2){ apEvent('chunk-dig-skip','existing-route-failed '+cell.x+','+cell.y+','+cell.z); st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st); continue; } }
+  };
+
+  setRuntime('starting');
+  const firstLayer=Math.min(layers,Math.floor(st.nextIndex/perLayer));
+  if(cfg.digStairs&&firstLayer<layers&&bot.blockAt(new Vec3(box.xMin,yBottom,box.zMin))) st.stairs=planStairs(box,yTop-firstLayer,yBottom,st.stairs);
+  keptStairs=new Set((st.stairs||[]).map(keyOf));
+  missed.push(...[...(st.missed||[]),...cells.slice(0,firstLayer*perLayer)].filter(c=>verdict(c)==='dig'));
+  try{
+    chunkDigSaveState(st);
+    await cleanupScaffolds(token,{limit:24,olderThanMs:0,reason:'start-no-scaffold'}).catch(e=>{throwIfCancelled(token);});
+    let stop=null;
+    for(let i=firstLayer;i<layers&&!stop;i++){
+      const layer=cells.slice(i*perLayer,(i+1)*perLayer);
+      stop=await digAll(layer,i*perLayer); if(stop) break;
+      st.nextIndex=(i+1)*perLayer;
+      st.hazards=[...(st.hazards||[]),...layer.map(c=>({...c,block:blockName(new Vec3(c.x,c.y,c.z)),hazard:verdict(c)})).filter(c=>['lava','protected'].includes(c.hazard))].slice(-50);
+      chunkDigSaveState(st);
     }
-    if(bot.entity.position.distanceTo(center)>4.2||Math.floor(bot.entity.position.x)===cell.x&&Math.floor(bot.entity.position.z)===cell.z){
-      const stands=[];
-      for(const [dx,dz] of [[1,0],[-1,0],[0,1],[0,-1],[2,0],[-2,0],[0,2],[0,-2],[1,1],[-1,-1],[1,-1],[-1,1],[3,0],[-3,0],[0,3],[0,-3],[2,1],[2,-1],[-2,1],[-2,-1],[1,2],[1,-2],[-1,2],[-1,-2],[2,2],[-2,-2],[2,-2],[-2,2]]){
-        const fx=cell.x+dx, fz=cell.z+dz;
-        for(const fy of [cell.y+1,cell.y+2]){
-          const floor=bot.blockAt(new Vec3(fx,fy-1,fz));
-          if(!floor||floor.boundingBox!=='block'||['water','lava'].includes(floor.name)) continue;
-          if(!['air','cave_air'].includes(blockName(new Vec3(fx,fy,fz)))) continue;
-          if(!['air','cave_air'].includes(blockName(new Vec3(fx,fy+1,fz)))) continue;
-          stands.push({x:fx+0.5,y:fy,z:fz+0.5,dist:bot.entity.position.distanceTo(new Vec3(fx+0.5,fy,fz+0.5))});
-          break;
-        }
+    // 取り残しの拾い直し。届かなかったマスも、周りが掘れたあとなら届くことが多い
+    if(!stop){
+      st.recheck=true; chunkDigSaveState(st);
+      for(let pass=1;pass<=2&&!stop;pass++){
+        await sleep(400);
+        const left=[...new Map([...missed,...cells].map(c=>[keyOf(c),c])).values()].filter(c=>verdict(c)==='dig'); if(!left.length) break;
+        apEvent('chunk-dig-recheck',`pass ${pass}: ${left.length} cells`);
+        gaveUp.clear(); attempts.clear(); stop=await digAll(left);
       }
-      stands.sort((a,b)=>(a.dist-b.dist)||(Math.abs(a.y-(cell.y+1))-Math.abs(b.y-(cell.y+1))));
-      let moved=false;
-      if(!stands.length){
-        // Early skip: no standable cell around the target at all.
-        stuck++; st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st);
-        recordOpt('digSkip:no-stand'); recordOptFailure('unreachable no-stand');
-        apEvent('chunk-dig-skip','unreachable-no-stand '+cell.x+','+cell.y+','+cell.z); continue;
-      }
-      for(const s2 of stands.slice(0,3)){
-        throwIfCancelled(token);
-        const gotoTimeout=Math.min(4500,2000+Math.round(s2.dist*300));
-        try{ await gotoPos(s2.x,s2.y,s2.z,0.7,gotoTimeout,token); }catch(e){ throwIfCancelled(token); }
-        if(bot.entity.position.distanceTo(center)<=4.2&&!(Math.floor(bot.entity.position.x)===cell.x&&Math.floor(bot.entity.position.z)===cell.z)){ moved=true; break; }
-      }
-      if(!moved){
-        if(scaffoldRetryIndex!==st.nextIndex){scaffoldRetryIndex=st.nextIndex;scaffoldRetryCount=0;}
-        const horizDist=Math.hypot(bot.entity.position.x-(cell.x+0.5),bot.entity.position.z-(cell.z+0.5));
-        const maxRetry=horizDist>8?1:2;
-        if(scaffoldRetryCount<maxRetry){
-          scaffoldRetryCount++;
-          let recovered=false;
-          if(scaffoldRetryCount===1&&horizDist>4.2&&Math.abs(bot.entity.position.y-(cell.y+1))<=4){
-            recovered=await chunkDigBridgeToward(token,cell).catch(e=>{throwIfCancelled(token);return false;});
-            apEvent('chunk-dig-unreachable-existing-route',cell.x+','+cell.y+','+cell.z+' attempt '+scaffoldRetryCount+' ok='+recovered+' pos='+bot.entity.position.x.toFixed(1)+','+bot.entity.position.y.toFixed(1)+','+bot.entity.position.z.toFixed(1));
-          }else if(bot.entity.position.y<cell.y+1){
-            recovered=await chunkDigFallRecovery(token,cell.y+1).catch(e=>{throwIfCancelled(token);return false;});
-            apEvent('chunk-dig-unreachable-water-ladder',cell.x+','+cell.y+','+cell.z+' attempt '+scaffoldRetryCount+' ok='+recovered+' y='+bot.entity.position.y.toFixed(1));
-          }else if(bot.entity.position.y>cell.y+1){
-            const wr=await waterVerticalMove(cell.y+1,token).catch(e=>{throwIfCancelled(token);return {ok:false,error:String(e.message||e)};});
-            recovered=bot.entity.position.y<=cell.y+4;
-            if(!recovered) recovered=await chunkDigDescendStair(token,cell.y+1,cell).catch(e=>{throwIfCancelled(token);return false;});
-            apEvent('chunk-dig-unreachable-descend-existing',cell.x+','+cell.y+','+cell.z+' attempt '+scaffoldRetryCount+' ok='+recovered+' water='+JSON.stringify(wr)+' y='+bot.entity.position.y.toFixed(1));
-          }else{
-            recovered=await chunkDigBridgeToward(token,cell).catch(e=>{throwIfCancelled(token);return false;});
-            apEvent('chunk-dig-unreachable-existing-route',cell.x+','+cell.y+','+cell.z+' attempt '+scaffoldRetryCount+' ok='+recovered);
-          }
-          if(recovered||scaffoldRetryCount<maxRetry) continue;
-        }
-        stuck++; st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st); recordOpt('digSkip:unreachable'); recordOptFailure('unreachable-no-scaffold'); apEvent('chunk-dig-skip','unreachable-no-scaffold '+cell.x+','+cell.y+','+cell.z); continue;
-      }
+      if(!stop) st.recheck=false;
+      st.missed=[...missed,...cells].filter((c,i,a)=>verdict(c)==='dig'&&a.findIndex(o=>keyOf(o)===keyOf(c))===i).slice(0,200);
     }
-    await equipToolFor(block);
-    // re-check block after moving
-    const block2=bot.blockAt(pos);
-    if(!block2||['air','cave_air'].includes(block2.name)){ st.nextIndex++; st.skipped++; skippedThisRun++; continue; }
-    try{
-      await bot.lookAt(center,true);
-      await safeDig(block2,token);
-    }catch(e){
-      throwIfCancelled(token);
-      stuck++; apEvent('chunk-dig-fail',cell.x+','+cell.y+','+cell.z+' '+block2.name+' '+String(e.message||e));
-      st.nextIndex++; st.skipped++; skippedThisRun++; chunkDigSaveState(st); continue;
-    }
-    if(['air','cave_air'].includes(blockName(pos))){ st.dug++; dugThisRun++; recordOpt('digDug'); }
-    else { st.skipped++; skippedThisRun++; }
-    st.nextIndex++;
-    if(st.nextIndex%32===0) chunkDigSaveState(st);
-    sk.progress=Math.min(1,st.nextIndex/cells.length);
-    sk.detail='chunk dig '+st.nextIndex+'/'+cells.length+' dug '+st.dug+' y '+cell.y;
-    // pickup drops occasionally
-    if(dugThisRun%32===0) await pickupNearby(token).catch(e=>{throwIfCancelled(token);});
-    if(st.nextIndex%16===0) await cleanupScaffolds(token,{limit:4,olderThanMs:0,cell:cells[st.nextIndex]||cell,reason:"periodic-no-scaffold"}).catch(e=>{throwIfCancelled(token);});
-  }
-  await cleanupScaffolds(token,{limit:64,olderThanMs:0,reason:"layer-end-no-scaffold"}).catch(e=>{throwIfCancelled(token);});
-  await pickupNearby(token).catch(e=>{throwIfCancelled(token);});
-  if(chestPos&&(bot.inventory.emptySlotCount?bot.inventory.emptySlotCount():9)<=6){
-    const r=await chunkDigChestTrip(chestPos,token,'run-end-deposit');
-    if(r.ok) st.chestTrips++;
-  }
-  finish('succeeded',st.nextIndex>=cells.length?'chunk range complete':'maxBlocks reached; resume state saved');
+    if(stop&&stop!=='maxBlocks') return finish('failed',stop);
+    await cleanupScaffolds(token,{limit:64,olderThanMs:0,reason:'layer-end-no-scaffold'}).catch(e=>{throwIfCancelled(token);});
+    if(bot.inventory.emptySlotCount()>0) await pickupNearby(token).catch(e=>{throwIfCancelled(token);});
+    if(chestPos&&bot.inventory.emptySlotCount()<=6){ const r=await chunkDigChestTrip(chestPos,token,'run-end-deposit'); if(r.ok) st.chestTrips++; }
+    finish('succeeded',stop?'maxBlocks reached; resume state saved':'chunk range complete');
+    setTimeout(()=>chunkDigAutoTick(),500); // 5秒ごとの見回りを待たずに次の4層へ
+  } finally { chunkDigSaveState(st); }
 }
 
 // ===== Skill layer (ROS 2 Action equivalent) =====
@@ -4841,7 +4888,8 @@ function skillProgress(sk){
       progress=Math.min(1,f/Math.max(1,sk.params.count||2)); detail=`food items ${f}`;
       if(f>=(sk.params.count||2)) finishExecutionSkill(sk,'succeeded','food obtained');
     }
-    if(sk.status==='running'&&Date.now()>sk.deadline) cancelExecutionSkill(sk,'timeout:skill-deadline');
+    // 掘削は1手ごとに時間制限があるので、全体の期限では止めない。以前は状態画面を開いただけで、15分を過ぎた掘削が中断されていた
+    if(sk.status==='running'&&sk.name!=='chunk_dig'&&Date.now()>sk.deadline) cancelExecutionSkill(sk,'timeout:skill-deadline');
   }
   sk.progress=sk.status==='succeeded'?1:progress; sk.detail=detail; sk.updatedAt=Date.now();
   return sk;
@@ -5826,19 +5874,19 @@ setInterval(autoCurriculumTick,5000);
 // and automatically start the next range below when one range completes.
 // Manual cancelSkill disables this until chunk_dig is started manually again.
 let chunkDigAutoLastStartAt=0;
-function chunkDigAutoTick(){
+function chunkDigAutoTick(now=false){
   try{
     if(!cfg.chunkDig||!cfg.idleOnly||!bot.entity?.position||bot.health===undefined||bot.health<=0) return;
     if(autopilot.memory?.chunkDigAuto===false) return;
-    if(Date.now()-chunkDigAutoLastStartAt<15000) return;
-    if(autopilot.skills.some(x=>x.status==="running")||autopilot.tasks.some(t=>t.status==="running")||autopilot.manualBusy>0) return;
+    if(!now&&Date.now()-chunkDigAutoLastStartAt<15000) return;
+    if(autopilot.skills.some(x=>x.status==="running")||autopilot.tasks.some(t=>t.status==="running")||autopilot.manualBusy>0||autopilot.chatMove||(autopilot.goal?.type||'idle')!=='idle') return;
     const last=[...autopilot.skills].reverse().find(x=>x.name==="chunk_dig");
-    if(last&&last.status==="failed"&&Date.now()-(last.endedAt||last.updatedAt||0)<(/chest full/i.test(String(last.reason||''))?300000:60000)) return;
+    if(!now&&last&&last.status==="failed"&&Date.now()-(last.endedAt||last.updatedAt||0)<(/chest full/i.test(String(last.reason||''))?300000:60000)) return;
     const st=chunkDigLoadState();
     if(!st||st.chunkX===undefined||st.chunkZ===undefined||st.yTop===undefined||st.yBottom===undefined) return;
-    const total=st.bounds?(Math.abs(st.bounds.xMax-st.bounds.xMin)+1)*(Math.abs(st.bounds.zMax-st.bounds.zMin)+1)*(st.yTop-st.yBottom+1):16*16*(st.yTop-st.yBottom+1);
+    const total=openPitSize(st);
     let yTop=st.yTop,yBottom=st.yBottom,reset=false;
-    if(st.complete||st.nextIndex>=total){
+    if(st.complete||(st.nextIndex>=total&&!st.recheck)){
       if(yBottom<=-64) return;
       yTop=yBottom-1; yBottom=Math.max(-64,yTop-3); reset=true;
     }
@@ -5848,7 +5896,7 @@ function chunkDigAutoTick(){
     if(!r.ok) apEvent("chunk-dig-auto-next-deferred",String(r.error||"unknown"));
   }catch(e){ console.log("chunk-dig auto-next fail",String(e.message||e)); }
 }
-setInterval(chunkDigAutoTick,5000);
+setInterval(()=>chunkDigAutoTick(),5000);
 
 function commanderSummary(){
   const o=observation(); const inv={}; for(const i of o.inventory) inv[i.name]=(inv[i.name]||0)+i.count;
@@ -6364,4 +6412,5 @@ bot.on('spawn', () => {
 bot.on('kicked', reason => { console.log('kicked', reason); try{ recordException('kicked','major',{reason:String(reason?.translate||reason||'')},{key:'kicked',cooldownMs:0,force:true}); }catch(_){} });
 bot.on('error', err => { console.log('error', err.message); try{ recordException('bot-error','warning',{message:String(err.message||err)},{key:'bot-error'}); }catch(_){} });
 bot.on('end', reason => { console.log('end', reason); try{ recordException('disconnect','major',{reason:String(reason||'')},{key:'disconnect',cooldownMs:0,force:true}); }catch(_){} clearControls(); setTimeout(() => process.exit(1), 1000); });
-setInterval(() => { if (Date.now() - lastControlAt > 3000 && !autopilot.skills.some(sk=>sk.name==="chunk_dig"&&sk.status==="running")) clearControls(); }, 500);
+// 外部からの直接操作（control）が途切れた時だけ手を離す。以前は移動中でも0.5秒ごとに全操作を消していた
+setInterval(() => { if (lastControlAt && Date.now() - lastControlAt > 3000) { lastControlAt = 0; clearControls(); } }, 500);
