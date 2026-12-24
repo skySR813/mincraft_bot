@@ -1,0 +1,1 @@
+{"dependencies":{"discord.js":"^14.16.0"},"description":"DiscordからMinecraft Botへ安全な命令だけを送るブリッジ","engines":{"node":">=18"},"main":"src/index.js","name":"minecraft-discord-bot","private":true,"scripts":{"check":"node --check src/index.js && node --check src/agent-client.js && node --check src/commands.js","start":"node src/index.js"},"version":"0.1.0"}

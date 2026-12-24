@@ -1,0 +1,7 @@
+from agent_cmd import req, summary
+print(req("goto",x=-10,y=118,z=11,range=2,timeoutMs=30000),flush=True)
+print("IRON",req("collect",names=["iron_ore"],count=10,maxDistance=40),flush=True)
+summary()
+print("RETURN",req("goto",x=-10,y=118,z=11,range=3,timeoutMs=60000),flush=True)
+summary()
+print("DAY7_DONE",flush=True)

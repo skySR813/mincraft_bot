@@ -1,0 +1,5 @@
+2026-12-20 15:39 user decided to regenerate world.
+Old world state archived as archive/autopilot_state.old-world-20261220-1540.json
+and autopilot_state.old-world-20261220-1540.json.bak (home/chest/sheep/danger zones are old-world).
+autopilot_state.json removed so next agent start begins with fresh memory for new world.
+Do not rejoin until user confirms server regeneration/restart.
