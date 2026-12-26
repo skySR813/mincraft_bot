@@ -1,0 +1,274 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const { parseCommand, createHandler } = require('../src/commands');
+const { makeAuthorizer } = require('../src/auth');
+const { scanChunk } = require('../src/scan');
+const { drawMap } = require('../src/map');
+const { parseProcesses, createBotCtl } = require('../src/botctl');
+const { agentBatch, agentRequest } = require('../src/agent-client');
+const { startMockAgent } = require('./mock-agent');
+
+test('parser: commands and aliases', () => {
+  assert.deepEqual(parseCommand('!mc status'), { action: 'status' });
+  assert.deepEqual(parseCommand('!mc 起動'), { action: 'start' });
+  assert.deepEqual(parseCommand('!mc 退出'), { action: 'stop' });
+  assert.deepEqual(parseCommand('!mc goto -216 46 296'), { action: 'goto', x: -216, y: 46, z: 296 });
+  assert.deepEqual(parseCommand('!mc dig -14 18'), { action: 'digscan', cx: -14, cz: 18 });
+  assert.deepEqual(parseCommand('!mc dig at -220 292'), { action: 'digscan', cx: -14, cz: 18 });
+  assert.deepEqual(parseCommand('!mc dig stop'), { action: 'digstop' });
+  assert.deepEqual(parseCommand('!mc dig resume'), { action: 'digresume' });
+  assert.deepEqual(parseCommand('!mc map wide'), { action: 'map', view: 'wide' });
+  assert.equal(parseCommand('hello').action, 'ignore');
+  assert.equal(parseCommand('!mc goto a b c').action, 'error');
+  assert.equal(parseCommand('!mc frobnicate').action, 'unknown');
+});
+
+test('auth: only allowlisted user+channel', () => {
+  const auth = makeAuthorizer({
+    DISCORD_ALLOWED_USER_IDS: '111,222',
+    DISCORD_ALLOWED_CHANNEL_IDS: '999',
+  });
+  assert.equal(auth.isAllowed('111', '999'), true);
+  assert.equal(auth.isAllowed('333', '999'), false);
+  assert.equal(auth.isAllowed('111', '888'), false);
+  assert.equal(makeAuthorizer({}).configured, false);
+});
+
+test('parseProcesses', () => {
+  const ps = [
+    '  101     1 node agent.js',
+    '  100     1 bash ./start-agent.sh',
+    '  200     1 java -Xms64M -jar ViaProxy.jar cli --bind-address 0.0.0.0:25568',
+    '  300     1 node src/index.js',
+  ].join('\n');
+  const p = parseProcesses(ps);
+  assert.deepEqual(p.agent.map((x) => x.pid), [101]);
+  assert.deepEqual(p.wrapper.map((x) => x.pid), [100]);
+  assert.deepEqual(p.viaproxy.map((x) => x.pid), [200]);
+});
+
+test('map PNG generation', () => {
+  for (const view of ['near', 'wide']) {
+    const png = drawMap({ view, botPos: { x: -220, y: -62, z: 292 }, selected: { cx: -14, cz: 18 } });
+    assert.equal(png[0], 0x89);
+    assert.equal(png.toString('ascii', 1, 4), 'PNG');
+    assert.ok(png.length > 3000, `${view} png too small: ${png.length}`);
+  }
+  const noBot = drawMap({ view: 'near', botPos: null });
+  assert.ok(noBot.length > 3000);
+});
+
+test('scan with mock agent: top, floor, protected, building', async () => {
+  const mock = await startMockAgent();
+  try {
+    const batch = (reqs) => agentBatch(reqs, { port: mock.port, token: 'test', timeoutMs: 60000 });
+    const s = await scanChunk(-14, 16, { batch });
+    assert.equal(s.groundTop, 45);
+    assert.equal(s.bedrockTop, -60);
+    assert.equal(s.floor, -59);
+    assert.equal(s.unscannable, false);
+    const prot = s.protectedCells.map((c) => c[3]).sort();
+    assert.deepEqual(prot, ['trial_spawner', 'vault']);
+    assert.equal(s.verdict, 'warn'); // postponed chunk + protected cells
+  } finally {
+    mock.server.close();
+  }
+});
+
+test('scan unscannable when not spawned (null blocks)', async () => {
+  const mock = await startMockAgent({ spawned: false });
+  try {
+    const batch = (reqs) => agentBatch(reqs, { port: mock.port, token: 'test', timeoutMs: 60000 });
+    const s = await scanChunk(-14, 18, { batch });
+    assert.equal(s.unscannable, true);
+    assert.equal(s.verdict, 'refuse');
+  } finally {
+    mock.server.close();
+  }
+});
+
+function mockDeps(mock, overrides = {}) {
+  const request = (cmd, params, opts) => agentRequest(cmd, params, { port: mock.port, token: 'test', ...opts });
+  const botctl = {
+    status: async () => ({
+      agentRunning: true, agentPids: [101], wrapperPids: [100],
+      viaproxyRunning: true, viaproxyListening: true,
+      spawned: mock.state.spawned,
+      observe: mock.state.spawned ? {
+        position: mock.state.position, health: 20, food: 18,
+        inventory: [{ name: 'netherite_pickaxe', count: 1 }],
+      } : null,
+      observeError: null,
+      digState: { chunkX: -14, chunkZ: 18, yTop: -60, yBottom: -63, nextIndex: 723, dug: 420, skipped: 301 },
+    }),
+    digState: () => ({ chunkX: -14, chunkZ: 18, yTop: -60, yBottom: -63, nextIndex: 723 }),
+    startBot: async () => ({ state: 'spawned', status: await botctl.status() }),
+    stopBot: async () => ({ state: 'stopped', status: await botctl.status() }),
+    restartBot: async () => ({ started: { state: 'spawned', status: await botctl.status() } }),
+  };
+  const guardCalls = [];
+  const guardApi = {
+    guardStatus: () => ({ running: false, job: null, logTail: [] }),
+    startDigGuard: (job) => { guardCalls.push(job); return { ...job, floor: job.scan.floor, startedAt: 'now' }; },
+    stopDigGuard: async () => ({ guardWasRunning: false, cancelled: false }),
+  };
+  const handler = createHandler({
+    botctl,
+    agentRequest: request,
+    scanChunk: (cx, cz, deps) => scanChunk(cx, cz, {
+      ...deps,
+      batch: (reqs) => agentBatch(reqs, { port: mock.port, token: 'test', timeoutMs: 60000 }),
+    }),
+    guard: guardApi,
+    ...overrides,
+  });
+  return { handler, guardCalls, request };
+}
+
+test('dig flow: scan -> confirm -> guard start (mock)', async () => {
+  const mock = await startMockAgent();
+  try {
+    const { handler, guardCalls } = mockDeps(mock);
+    const ctx = { userId: '111', channelId: '999' };
+    const scanReply = await handler.handleCommand('!mc dig -14 18', ctx);
+    assert.match(scanReply.content, /掘削下限 y=-59/);
+    assert.match(scanReply.content, /y=-53 層から再開/); // resume point above floor
+    const btn = scanReply.components[0].components[0];
+    assert.match(btn.custom_id, /^mc:diggo:/);
+    assert.equal(btn.disabled, false);
+    // another user cannot confirm
+    const denied = await handler.handleInteraction(btn.custom_id, null, { userId: '222', channelId: '999' });
+    assert.match(denied.content, /本人のみ/);
+    assert.equal(guardCalls.length, 0);
+    const go = await handler.handleInteraction(btn.custom_id, null, ctx);
+    assert.match(go.content, /掘削を開始しました/);
+    assert.equal(guardCalls.length, 1);
+    assert.equal(guardCalls[0].cx, -14);
+    assert.equal(guardCalls[0].startTop, -53);
+    // game chat announcement was sent, no server command
+    const says = mock.calls.filter((c) => c.cmd === 'say');
+    assert.equal(says.length, 1);
+    assert.ok(!says[0].text.startsWith('/'));
+  } finally {
+    mock.server.close();
+  }
+});
+
+test('chat: server commands rejected', async () => {
+  const mock = await startMockAgent();
+  try {
+    const { handler } = mockDeps(mock);
+    const r = await handler.handleCommand('!mc chat /kill HelperBot', { userId: '111' });
+    assert.match(r.content, /禁止/);
+    assert.equal(mock.calls.filter((c) => c.cmd === 'say').length, 0);
+    const ok = await handler.handleCommand('!mc chat こんにちは', { userId: '111' });
+    assert.match(ok.content, /送信しました/);
+  } finally {
+    mock.server.close();
+  }
+});
+
+test('goto bounds and modal', async () => {
+  const mock = await startMockAgent();
+  try {
+    const { handler } = mockDeps(mock);
+    const out = await handler.handleCommand('!mc goto 99999 64 0', { userId: '111' });
+    assert.match(out.content, /範囲外/);
+    const ok = await handler.handleModal('mc:coordsmodal', { x: '-216', y: '46', z: '296' }, { userId: '111' });
+    assert.match(ok.content, /移動結果/);
+    assert.deepEqual(mock.state.position, { x: -216, y: 46, z: 296 });
+  } finally {
+    mock.server.close();
+  }
+});
+
+test('map reply has image + select menu; select shows actions', async () => {
+  const mock = await startMockAgent();
+  try {
+    const { handler } = mockDeps(mock);
+    const r = await handler.handleCommand('!mc map', { userId: '111' });
+    assert.equal(r.files[0].name, 'chunk-map.png');
+    assert.equal(r.files[0].buffer[0], 0x89);
+    const select = r.components[0].components[0];
+    assert.equal(select.custom_id, 'mc:selchunk');
+    assert.ok(select.options.length >= 10 && select.options.length <= 25);
+    const sel = await handler.handleInteraction('mc:selchunk', ['-14,18'], { userId: '111' });
+    assert.match(sel.content, /チャンク \(-14,18\)/);
+    const labels = sel.components[0].components.map((b) => b.label);
+    assert.ok(labels.includes('ここへ移動'));
+    assert.ok(labels.some((l) => l.includes('ここを掘る')));
+  } finally {
+    mock.server.close();
+  }
+});
+
+test('botctl start: no double start, spawn wait, auto-resume off', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mcbotctl-'));
+  const agentDir = path.join(tmp, 'linux-agent');
+  fs.mkdirSync(agentDir);
+  fs.writeFileSync(path.join(agentDir, 'autopilot_state.json'),
+    JSON.stringify({ memory: { chunkDigAuto: true } }));
+  const spawnedCmds = [];
+  let observeCount = 0;
+  const ctl = createBotCtl({
+    paths: { agentDir, discordDir: tmp, viaproxyDir: tmp },
+    exec: async () => ({ ok: true, stdout: '' }), // nothing running
+    spawn: (cmd, args) => { spawnedCmds.push([cmd, args]); return { pid: 555, unref() {} }; },
+    portListening: async () => true, // ViaProxy already up
+    sleep: async () => {},
+    agentRequest: async (cmd) => {
+      if (cmd === 'observe') {
+        observeCount++;
+        if (observeCount < 3) throw new Error("Cannot read properties of undefined (reading 'getBlock')");
+        return { position: { x: 0, y: 64, z: 0 }, health: 20, food: 20, dimension: 'minecraft:overworld', inventory: [] };
+      }
+      if (cmd === 'skillStatus') return { skills: [] };
+      return { ok: true };
+    },
+  });
+  const progress = [];
+  const r = await ctl.startBot((t) => progress.push(t));
+  assert.equal(r.state, 'spawned');
+  assert.equal(r.autoResumeDisabled, true);
+  assert.deepEqual(spawnedCmds.map((c) => c[0]), ['bash']);
+  const state = JSON.parse(fs.readFileSync(path.join(agentDir, 'autopilot_state.json'), 'utf8'));
+  assert.equal(state.memory.chunkDigAuto, false);
+});
+
+test('botctl start: already spawned / running-not-spawned', async () => {
+  const mk = (observeImpl) => createBotCtl({
+    exec: async () => ({ ok: true, stdout: '101 100 node agent.js\n100 1 bash ./start-agent.sh' }),
+    spawn: () => { throw new Error('must not spawn'); },
+    portListening: async () => true,
+    sleep: async () => {},
+    agentRequest: observeImpl,
+  });
+  const spawned = mk(async () => ({ position: { x: 0, y: 64, z: 0 }, health: 20, food: 20, dimension: 'minecraft:overworld', inventory: [] }));
+  assert.equal((await spawned.startBot()).state, 'already-spawned');
+  const notSpawned = mk(async () => { throw new Error('getBlock'); });
+  assert.equal((await notSpawned.startBot()).state, 'running-not-spawned');
+});
+
+test('botctl stop: quit then confirm exit', async () => {
+  let psCalls = 0;
+  const ctl = createBotCtl({
+    exec: async () => {
+      psCalls++;
+      // first status: running; afterwards: gone
+      return { ok: true, stdout: psCalls <= 1 ? '101 100 node agent.js\n100 1 bash ./start-agent.sh' : '' };
+    },
+    portListening: async () => true,
+    sleep: async () => {},
+    agentRequest: async (cmd) => {
+      if (cmd === 'observe') throw new Error('getBlock');
+      return { ok: true };
+    },
+  });
+  const r = await ctl.stopBot();
+  assert.equal(r.state, 'stopped');
+});

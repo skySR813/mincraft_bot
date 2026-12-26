@@ -1,0 +1,14 @@
+[Unit]
+Description=Minecraft Bot Discord bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/mc-ros-prototype/discord-bot
+ExecStart=/usr/bin/node src/index.js
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

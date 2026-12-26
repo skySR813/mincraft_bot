@@ -1,7 +1,12 @@
 'use strict';
+// Discord bridge: message commands (!mc ...), buttons, chunk select
+// menu and coordinate modals. Only allowlisted users/channels may
+// operate; everything is audit-logged (never the token).
 const fs = require('fs');
 const path = require('path');
-const { handleCommand } = require('./commands');
+const { handleCommand, handleInteraction, handleModal } = require('./commands');
+const { makeAuthorizer } = require('./auth');
+const { MODALS } = require('./ui');
 
 const dir = path.resolve(__dirname, '..');
 const envPath = path.join(dir, 'discord.env');
@@ -17,63 +22,164 @@ function loadEnv() {
   return out;
 }
 
-const env = loadEnv();
-const token = env.DISCORD_BOT_TOKEN || '';
-const allowedUsers = new Set((env.DISCORD_ALLOWED_USER_IDS || '').split(',').map((s) => s.trim()).filter(Boolean));
-const allowedChannels = new Set((env.DISCORD_ALLOWED_CHANNEL_IDS || '').split(',').map((s) => s.trim()).filter(Boolean));
+function main() {
+  const env = loadEnv();
+  const token = env.DISCORD_BOT_TOKEN || '';
+  const auth = makeAuthorizer(env);
 
-if (!token || !allowedUsers.size || !allowedChannels.size) {
-  console.log('Discord Botは未登録です。トークンをチャットに貼らず、Linux PCで次を実行してください:');
-  console.log('  cd ~/mc-ros-prototype/discord-bot && ./register-token.sh');
-  process.exit(0);
-}
-
-let Client, GatewayIntentBits;
-try {
-  ({ Client, GatewayIntentBits } = require('discord.js'));
-} catch (_) {
-  console.log('discord.js が未インストールです。次を実行してください:');
-  console.log('  cd ~/mc-ros-prototype/discord-bot && npm install');
-  process.exit(0);
-}
-
-const auditPath = path.join(dir, 'audit.log');
-function audit(entry) {
-  try { fs.appendFileSync(auditPath, JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n'); } catch (_) {}
-}
-
-const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
-});
-
-const lastByUser = new Map();
-
-client.once('ready', () => console.log('discord bridge ready as', client.user.tag));
-
-client.on('messageCreate', async (msg) => {
-  if (msg.author.bot) return;
-  if (!msg.content.startsWith('!mc')) return;
-  if (!allowedChannels.has(msg.channelId) || !allowedUsers.has(msg.author.id)) {
-    audit({ user: msg.author.id, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'denied' });
-    return; // silently ignore unauthorized users/channels
+  if (!token || !auth.configured) {
+    console.log('Discord Botは未登録です。トークンをチャットに貼らず、Linux PCで次を実行してください:');
+    console.log('  cd ~/mc-ros-prototype/discord-bot && ./register-token.sh');
+    process.exit(0);
   }
-  const now = Date.now();
-  if (now - (lastByUser.get(msg.author.id) || 0) < 3000) {
-    await msg.reply('少し待ってから送ってください。').catch(() => {});
-    return;
-  }
-  lastByUser.set(msg.author.id, now);
+
+  let discord;
   try {
-    const reply = await handleCommand(msg.content);
-    audit({ user: msg.author.id, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'ok' });
-    await msg.reply(String(reply).slice(0, 1900));
-  } catch (e) {
-    audit({ user: msg.author.id, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'error', error: String(e.message || e) });
-    await msg.reply('実行できませんでした: ' + String(e.message || e).slice(0, 300)).catch(() => {});
+    discord = require('discord.js');
+  } catch (_) {
+    console.log('discord.js が未インストールです。次を実行してください:');
+    console.log('  cd ~/mc-ros-prototype/discord-bot && npm install');
+    process.exit(0);
   }
-});
+  const {
+    Client, GatewayIntentBits, AttachmentBuilder,
+    ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder,
+  } = discord;
 
-client.login(token).catch((e) => {
-  console.error('Discord login failed:', String(e.message || e));
-  process.exit(1);
-});
+  const auditPath = path.join(dir, 'audit.log');
+  function audit(entry) {
+    try { fs.appendFileSync(auditPath, JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n'); } catch (_) {}
+  }
+
+  const client = new Client({
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+  });
+
+  const lastByUser = new Map();
+  function rateLimited(userId, ms = 2000) {
+    const now = Date.now();
+    if (now - (lastByUser.get(userId) || 0) < ms) return true;
+    lastByUser.set(userId, now);
+    return false;
+  }
+
+  function toPayload(reply) {
+    if (!reply) return null;
+    if (typeof reply === 'string') return { content: reply.slice(0, 1900) };
+    const payload = { content: String(reply.content || '').slice(0, 1900) };
+    if (reply.components) payload.components = reply.components;
+    if (reply.files && reply.files.length) {
+      payload.files = reply.files.map((f) => new AttachmentBuilder(f.buffer, { name: f.name }));
+    }
+    return payload;
+  }
+
+  // Run a handler with progress edits on an already-sent/deferred reply.
+  async function runWithProgress(editFn, fn) {
+    const lines = [];
+    let lastEdit = 0;
+    const onProgress = (text) => {
+      lines.push(text);
+      const now = Date.now();
+      if (now - lastEdit < 2500) return;
+      lastEdit = now;
+      editFn({ content: lines.join('\n').slice(0, 1900) }).catch(() => {});
+    };
+    return fn(onProgress);
+  }
+
+  client.once('ready', () => console.log('discord bridge ready as', client.user.tag));
+
+  client.on('messageCreate', async (msg) => {
+    if (msg.author.bot) return;
+    if (!/^!mc(\s|$)/i.test(msg.content)) return;
+    if (!auth.isAllowed(msg.author.id, msg.channelId)) {
+      audit({ user: msg.author.id, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'denied' });
+      return; // silently ignore unauthorized users/channels
+    }
+    if (rateLimited(msg.author.id)) {
+      await msg.reply('少し待ってから送ってください。').catch(() => {});
+      return;
+    }
+    const sent = await msg.reply('実行中…').catch(() => null);
+    try {
+      const reply = await runWithProgress(
+        (p) => (sent ? sent.edit(p) : Promise.resolve()),
+        (onProgress) => handleCommand(msg.content, {
+          userId: msg.author.id, channelId: msg.channelId, onProgress,
+        }),
+      );
+      audit({ user: msg.author.id, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'ok' });
+      if (sent) await sent.edit(toPayload(reply)).catch(() => {});
+    } catch (e) {
+      audit({ user: msg.author.id, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'error', error: String(e.message || e) });
+      if (sent) await sent.edit('実行できませんでした: ' + String(e.message || e).slice(0, 300)).catch(() => {});
+    }
+  });
+
+  client.on('interactionCreate', async (interaction) => {
+    const userId = interaction.user.id;
+    const channelId = interaction.channelId;
+    const label = interaction.customId || interaction.type;
+    if (!auth.isAllowed(userId, channelId)) {
+      audit({ user: userId, channel: channelId, command: `interaction:${label}`, result: 'denied' });
+      if (interaction.isRepliable()) {
+        await interaction.reply({ content: 'このBotを操作する権限がありません。', ephemeral: true }).catch(() => {});
+      }
+      return;
+    }
+
+    // Coordinate modals open immediately (cannot defer first).
+    if (interaction.isButton() && MODALS[interaction.customId]) {
+      const def = MODALS[interaction.customId];
+      const modal = new ModalBuilder().setCustomId(def.customId).setTitle(def.title);
+      for (const f of def.fields) {
+        const input = new TextInputBuilder()
+          .setCustomId(f.customId)
+          .setLabel(f.label)
+          .setStyle(TextInputStyle.Short)
+          .setRequired(!!f.required);
+        if (f.placeholder) input.setPlaceholder(f.placeholder);
+        modal.addComponents(new ActionRowBuilder().addComponents(input));
+      }
+      audit({ user: userId, channel: channelId, command: `interaction:${label}`, result: 'modal-open' });
+      await interaction.showModal(modal).catch(() => {});
+      return;
+    }
+
+    if (!interaction.isButton() && !interaction.isStringSelectMenu() && !interaction.isModalSubmit()) return;
+    if (rateLimited(userId, 1000)) {
+      await interaction.reply({ content: '少し待ってから押してください。', ephemeral: true }).catch(() => {});
+      return;
+    }
+    await interaction.deferReply().catch(() => {});
+    try {
+      const reply = await runWithProgress(
+        (p) => interaction.editReply(p),
+        (onProgress) => {
+          const ctx = { userId, channelId, onProgress };
+          if (interaction.isModalSubmit()) {
+            const fields = {};
+            for (const [k, v] of interaction.fields.fields) fields[k] = v.value;
+            return handleModal(interaction.customId, fields, ctx);
+          }
+          return handleInteraction(interaction.customId, interaction.values, ctx);
+        },
+      );
+      audit({ user: userId, channel: channelId, command: `interaction:${label}`, result: 'ok' });
+      await interaction.editReply(toPayload(reply) || { content: '完了しました。' }).catch(() => {});
+    } catch (e) {
+      audit({ user: userId, channel: channelId, command: `interaction:${label}`, result: 'error', error: String(e.message || e) });
+      await interaction.editReply('実行できませんでした: ' + String(e.message || e).slice(0, 300)).catch(() => {});
+    }
+  });
+
+  client.login(token).catch((e) => {
+    console.error('Discord login failed:', String(e.message || e));
+    process.exit(1);
+  });
+}
+
+if (require.main === module) main();
+
+module.exports = { loadEnv };

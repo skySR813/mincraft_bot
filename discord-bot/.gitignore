@@ -1,3 +1,8 @@
 discord.env
 audit.log
 node_modules/
+dig-job.json
+dig-guard.log
+agent-out.log
+viaproxy-out.log
+__pycache__/
