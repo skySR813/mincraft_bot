@@ -177,3 +177,55 @@ Discord実接続（ボタン・メニュー・フォームの実表示）は、�
   サーバーへの招待や、管理者へのURL共有による追加は可能。
   追加できない場合は一時的にONにして追加後すぐOFFに戻す）
 - 命令用チャンネルは関係者だけが見られる設定にするとより安全
+
+## 特殊な要求をMuseへ回す（!mc ask）
+
+定型コマンドで対応できない要求は、Muse（無課金方式。有料の外部AI APIは
+使いません）へ回せます。許可ユーザー・許可チャンネルのみ使えます。
+
+```
+!mc ask 近くの家を壊さずに、次に掘れる16×16を探してほしい
+!mc muse 岩盤の窪みに詰まった。脱出して掘削を再開して
+!mc ask status        # 未処理件数と直近の要求の状態
+```
+
+流れ:
+
+1. Discord Botが即座に受付返信をし、要求を Linux PC の
+   `muse_queue.jsonl` へ追記します（要求ID、時刻、ユーザー、サーバー／
+   チャンネル、要求文、受付時点のBot状態スナップショット）。
+   サーバーコマンド（`/`始まり）やトークン等の秘密情報らしきものを含む
+   要求は受け付けません。監査ログにも要求文は残しません。
+2. Muse側の軽量な監視（hook）がキューの新規行だけを検知して起きるため、
+   要求がない間はトークンを消費しません。Museは状況を確認し、
+   既存の安全条件（16×16全幅／岩盤下限より深く掘らない／スポナー等は
+   そのセルだけ残す／足場は置かない、脱出・移動時の数個のみ例外／
+   家・建築物とその周辺の土地を壊さない／前回位置の周辺限定／
+   許可範囲外の操作は実行前に確認）の中で判断・操作します。
+3. Museは結果を `muse_outbox.jsonl` へ書き、Discord Botが元の
+   チャンネルへ1回だけ投稿します（投稿済みは `muse_sent.jsonl` に記録し
+   重複投稿しません。許可チャンネル以外へは投稿しません）。
+
+破壊的・不可逆な操作や範囲が曖昧な要求では、Museは実行せず
+確認質問を返します。その場合は、答えを新しい `!mc ask` で送ってください。
+
+### Muse側の処理手順（運用メモ）
+
+```bash
+cd ~/mc-ros-prototype/discord-bot
+node src/muse-tools.js pending   # 未処理の要求（JSON行）
+node src/muse-tools.js list      # 全要求と状態
+node src/muse-tools.js reply <要求ID> in_progress '確認しています'
+node src/muse-tools.js reply <要求ID> question 'どの範囲まで掘ってよいですか？'
+node src/muse-tools.js reply <要求ID> done '対応結果…'
+node src/muse-tools.js reply <要求ID> refused '対応できない理由…'
+```
+
+- 処理済みマークは「done／refused の返信を書くこと」です。
+  question は回答待ち、in_progress は対応中を表します。
+- 要求文は許可ユーザーの依頼として扱いますが、安全条件とユーザーの
+  最新指示が優先します。条件に反する要求は実行せず、理由を返します。
+- ゲーム内チャットの非定型指示用 `ai_chat_queue.jsonl` とは別キューです。
+  こちらはDiscord発の特殊要求専用で、混ぜません。
+- `muse_queue.jsonl` / `muse_outbox.jsonl` / `muse_sent.jsonl` は
+  実データのためGitHubへpushしません（.gitignore済み）。

@@ -8,6 +8,7 @@ const { handleCommand, handleInteraction, handleModal } = require('./commands');
 const { makeAuthorizer, isValidIdList } = require('./auth');
 const { loginWithRetry } = require('./login');
 const { MODALS } = require('./ui');
+const { createMuseQueue } = require('./muse-queue');
 
 const dir = path.resolve(__dirname, '..');
 const envPath = path.join(dir, 'discord.env');
@@ -60,6 +61,14 @@ function main() {
     try { fs.appendFileSync(auditPath, JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n'); } catch (_) {}
   }
 
+  // Never store special-request text (it may contain anything the
+  // requester typed) in the audit log; the queue itself is the record.
+  function auditCommand(content) {
+    const t = String(content || '');
+    if (/^!mc\s+(ask|muse|相談|特殊)(\s|$)/i.test(t)) return '!mc ask (本文はキューに記録)';
+    return t.slice(0, 200);
+  }
+
   const client = new Client({
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
   });
@@ -97,13 +106,25 @@ function main() {
     return fn(onProgress);
   }
 
-  client.once('ready', () => console.log('discord bridge ready as', client.user.tag, `(${client.guilds.cache.size} servers)`));
+  client.once('ready', () => {
+    console.log('discord bridge ready as', client.user.tag, `(${client.guilds.cache.size} servers)`);
+    // Post Muse's replies (muse_outbox.jsonl) back to the channel
+    // each special request came from, once each.
+    const museQueue = createMuseQueue({ dir });
+    museQueue.startOutboxWatcher(
+      async (channelId, content) => {
+        const ch = await client.channels.fetch(channelId);
+        if (ch && ch.isTextBased()) await ch.send(content);
+      },
+      (channelId) => auth.allowedChannels.has(String(channelId)),
+    );
+  });
 
   client.on('messageCreate', async (msg) => {
     if (msg.author.bot) return;
     if (!/^!mc(\s|$)/i.test(msg.content)) return;
     if (!auth.isAllowed(msg.author.id, msg.channelId)) {
-      audit({ user: msg.author.id, userName: msg.author.username, guild: msg.guildId, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'denied' });
+      audit({ user: msg.author.id, userName: msg.author.username, guild: msg.guildId, channel: msg.channelId, command: auditCommand(msg.content), result: 'denied' });
       return; // silently ignore unauthorized users/channels
     }
     if (rateLimited(msg.author.id)) {
@@ -115,13 +136,14 @@ function main() {
       const reply = await runWithProgress(
         (p) => (sent ? sent.edit(p) : Promise.resolve()),
         (onProgress) => handleCommand(msg.content, {
-          userId: msg.author.id, channelId: msg.channelId, onProgress,
+          userId: msg.author.id, userName: msg.author.username,
+          guildId: msg.guildId, channelId: msg.channelId, onProgress,
         }),
       );
-      audit({ user: msg.author.id, userName: msg.author.username, guild: msg.guildId, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'ok' });
+      audit({ user: msg.author.id, userName: msg.author.username, guild: msg.guildId, channel: msg.channelId, command: auditCommand(msg.content), result: 'ok' });
       if (sent) await sent.edit(toPayload(reply)).catch(() => {});
     } catch (e) {
-      audit({ user: msg.author.id, userName: msg.author.username, guild: msg.guildId, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'error', error: String(e.message || e) });
+      audit({ user: msg.author.id, userName: msg.author.username, guild: msg.guildId, channel: msg.channelId, command: auditCommand(msg.content), result: 'error', error: String(e.message || e) });
       if (sent) await sent.edit('実行できませんでした: ' + String(e.message || e).slice(0, 300)).catch(() => {});
     }
   });
@@ -166,7 +188,7 @@ function main() {
       const reply = await runWithProgress(
         (p) => interaction.editReply(p),
         (onProgress) => {
-          const ctx = { userId, channelId, onProgress };
+          const ctx = { userId, userName: interaction.user.username, guildId: interaction.guildId, channelId, onProgress };
           if (interaction.isModalSubmit()) {
             const fields = {};
             for (const [k, v] of interaction.fields.fields) fields[k] = v.value;

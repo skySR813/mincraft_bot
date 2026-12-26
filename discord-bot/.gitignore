@@ -6,3 +6,6 @@ dig-guard.log
 agent-out.log
 viaproxy-out.log
 __pycache__/
+muse_queue.jsonl
+muse_outbox.jsonl
+muse_sent.jsonl

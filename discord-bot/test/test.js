@@ -344,3 +344,93 @@ test('invite URL: minimum permissions, bot scope, client id validation', () => {
   assert.throws(() => buildInviteUrl('Sky #3427'), /Client ID/);
   assert.throws(() => buildInviteUrl(''), /Client ID/);
 });
+
+const { createMuseQueue, validateRequestText } = require('../src/muse-queue');
+
+test('muse queue: ask appends request with snapshot, status shows pending', async () => {
+  const mock = await startMockAgent();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-muse-'));
+  try {
+    const museQueue = createMuseQueue({ dir: tmp });
+    const { handler } = mockDeps(mock, { museQueue });
+    const ctx = { userId: '111', userName: 'friend', guildId: 'g1', channelId: '999' };
+    const r = await handler.handleCommand('!mc ask 近くの家を壊さずに掘れる場所を探して', ctx);
+    assert.match(r.content, /Museへ送りました/);
+    assert.ok(r.museRequestId);
+    const pending = museQueue.pendingRequests();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].id, r.museRequestId);
+    assert.equal(pending[0].userName, 'friend');
+    assert.equal(pending[0].guildId, 'g1');
+    assert.equal(pending[0].channelId, '999');
+    assert.equal(pending[0].snapshot.spawned, true);
+    assert.match(pending[0].snapshot.statusText, /入場中/);
+    const st = await handler.handleCommand('!mc ask status', ctx);
+    assert.match(st.content, /未処理 1件/);
+    assert.match(st.content, /受付済み/);
+    // alias + muse subcommand parse
+    assert.deepEqual(parseCommand('!mc muse テスト'), { action: 'ask', text: 'テスト' });
+    assert.deepEqual(parseCommand('!mc ask status'), { action: 'askstatus' });
+  } finally {
+    mock.server.close();
+  }
+});
+
+test('muse queue: server commands and secrets rejected, nothing queued', async () => {
+  const mock = await startMockAgent();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-muse-'));
+  try {
+    const museQueue = createMuseQueue({ dir: tmp });
+    const { handler } = mockDeps(mock, { museQueue });
+    const ctx = { userId: '111', channelId: '999' };
+    const r1 = await handler.handleCommand('!mc ask /kill HelperBot して', ctx);
+    assert.match(r1.content, /サーバーコマンド/);
+    const fakeToken = 'a'.repeat(24) + '.' + 'b'.repeat(6) + '.' + 'c'.repeat(30);
+    const r2 = await handler.handleCommand(`!mc ask トークンは ${fakeToken} です`, ctx);
+    assert.match(r2.content, /秘密情報/);
+    const r3 = await handler.handleCommand('!mc ask password=hunter2secret', ctx);
+    assert.match(r3.content, /秘密情報/);
+    assert.equal(museQueue.listRequests().length, 0);
+    assert.equal(validateRequestText('').ok, false);
+    assert.equal(validateRequestText('x'.repeat(1001)).ok, false);
+    assert.equal(validateRequestText('岩盤の近くで詰まったらどうすればいい？').ok, true);
+  } finally {
+    mock.server.close();
+  }
+});
+
+test('muse outbox: reply posted once to original channel, dedup, allowlist', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-muse-'));
+  const q = createMuseQueue({ dir: tmp });
+  const req = q.appendRequest({
+    userId: '111', userName: 'friend', guildId: 'g1', channelId: '999',
+    text: '特殊な要求', snapshot: null,
+  });
+  q.appendReply({ id: req.id, status: 'question', text: 'どの範囲まで掘ってよいですか？' });
+  const sent = [];
+  const send = async (channelId, content) => { sent.push([channelId, content]); };
+  const allowed = (c) => c === '999';
+  assert.equal(await q.postPendingReplies(send, allowed), 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][0], '999');
+  assert.match(sent[0][1], /Museからの返答/);
+  assert.match(sent[0][1], /回答待ち/);
+  assert.match(sent[0][1], /<@111>/);
+  // second run: no duplicate
+  assert.equal(await q.postPendingReplies(send, allowed), 0);
+  assert.equal(sent.length, 1);
+  // status transitions: question -> done
+  assert.equal(q.listRequests()[0].status, 'question');
+  q.appendReply({ id: req.id, status: 'done', text: '対応しました' });
+  assert.equal(q.listRequests()[0].status, 'done');
+  assert.equal(q.pendingRequests().length, 0);
+  assert.equal(await q.postPendingReplies(send, allowed), 1);
+  // reply for a non-allowlisted channel is skipped, not posted
+  const req2 = q.appendRequest({
+    userId: '222', userName: 'x', guildId: 'g2', channelId: '888',
+    text: '別の要求', snapshot: null,
+  });
+  q.appendReply({ id: req2.id, status: 'done', text: 'done' });
+  assert.equal(await q.postPendingReplies(send, allowed), 0);
+  assert.equal(sent.length, 2);
+});

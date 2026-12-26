@@ -9,6 +9,7 @@ const { drawMap } = require('./map');
 const guard = require('./guard');
 const ui = require('./ui');
 const { knownChunk, STATUS_LABEL } = require('./chunks');
+const { createMuseQueue, validateRequestText } = require('./muse-queue');
 
 const GOTO_BOUNDS = { xMin: -4000, xMax: 4000, yMin: -64, yMax: 320, zMin: -4000, zMax: 4000 };
 const HELP = [
@@ -24,12 +25,14 @@ const HELP = [
   '`!mc dig resume` — 保存済み掘削チャンクを走査して再開',
   '`!mc dig stop` — 掘削停止',
   '`!mc chat <文章>` — ゲーム内チャット送信',
+  '`!mc ask <要求文>` — 定型コマンドでできない特殊な要求をMuseへ送る（状況を見て判断・操作し、結果をここへ返します）',
+  '`!mc ask status` — Museへの要求の処理状況',
   '掘削条件: 岩盤下限より深く掘らない／スポナー等はそのセルだけ残す／足場は置かない（脱出時数個のみ）／家・建築物は避ける／前回位置の周辺限定',
 ].join('\n');
 
 const ALIASES = {
   '起動': 'start', '退出': 'stop', '状態': 'status', '地図': 'map',
-  '使い方': 'help', 'ヘルプ': 'help', '再起動': 'restart',
+  '使い方': 'help', 'ヘルプ': 'help', '再起動': 'restart', '相談': 'ask', '特殊': 'ask',
 };
 
 // Pure parser (unit-tested). Returns {action, ...} or {action:'unknown'}.
@@ -66,6 +69,11 @@ function parseCommand(text) {
       return { action: 'error', message: '使い方: !mc dig cx cz（例: !mc dig -14 18）/ !mc dig resume / !mc dig stop' };
     }
     return { action: 'digscan', cx: Math.trunc(cx), cz: Math.trunc(cz) };
+  }
+  if (sub === 'ask' || sub === 'muse') {
+    const text = rest.replace(/^(ask|muse|相談|特殊)\s*/i, '').trim();
+    if (!text || text === 'status' || text === '状態') return { action: 'askstatus' };
+    return { action: 'ask', text };
   }
   if (sub === 'chat') {
     const msg = rest.replace(/^chat\s+/i, '');
@@ -121,6 +129,7 @@ function createHandler(deps = {}) {
   const scan = deps.scanChunk || scanChunk;
   const guardApi = deps.guard || guard;
   const draw = deps.drawMap || drawMap;
+  const museQueue = deps.museQueue || createMuseQueue();
 
   async function statusReply() {
     const st = await botctl.status();
@@ -311,7 +320,44 @@ function createHandler(deps = {}) {
     return { content: 'ゲーム内チャットへ送信しました。', components: ui.mainComponents() };
   }
 
-  // ctx: {userId, channelId, onProgress(text)}
+  async function askReply(text, ctx) {
+    const v = validateRequestText(text);
+    if (!v.ok) return { content: v.reason, components: ui.mainComponents() };
+    let snapshot = null;
+    try {
+      const st = await botctl.status();
+      snapshot = {
+        spawned: !!st.spawned,
+        agentRunning: !!st.agentRunning,
+        position: st.observe ? st.observe.position : null,
+        health: st.observe ? st.observe.health : null,
+        food: st.observe ? st.observe.food : null,
+        digState: st.digState || null,
+        guardRunning: !!guardApi.guardStatus().running,
+        statusText: formatStatus(st, guardApi.guardStatus()),
+      };
+    } catch (e) {
+      snapshot = { error: String(e.message || e).slice(0, 120) };
+    }
+    const entry = museQueue.appendRequest({
+      userId: ctx.userId, userName: ctx.userName,
+      guildId: ctx.guildId, channelId: ctx.channelId,
+      text: v.text, snapshot,
+    });
+    return {
+      content: `Museへ送りました（受付ID: ${entry.id}）。状況を見て判断し、対応結果をこのチャンネルへ返します。`
+        + '破壊的・曖昧な要求の場合は、実行前に確認質問が返ることがあります。'
+        + '処理状況は `!mc ask status` で確認できます。',
+      components: ui.mainComponents(),
+      museRequestId: entry.id,
+    };
+  }
+
+  function askStatusReply() {
+    return { content: museQueue.summary(), components: ui.mainComponents() };
+  }
+
+  // ctx: {userId, userName, guildId, channelId, onProgress(text)}
   async function handleCommand(text, ctx = {}) {
     const progress = ctx.onProgress || (() => {});
     const cmd = parseCommand(text);
@@ -341,6 +387,8 @@ function createHandler(deps = {}) {
       }
       case 'digstop': return digStopReply();
       case 'chat': return chatReply(cmd.text);
+      case 'ask': return askReply(cmd.text, ctx);
+      case 'askstatus': return askStatusReply();
       default: return { content: '不明な命令です。\n' + HELP, components: ui.mainComponents() };
     }
   }
