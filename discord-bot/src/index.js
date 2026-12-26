@@ -5,7 +5,8 @@
 const fs = require('fs');
 const path = require('path');
 const { handleCommand, handleInteraction, handleModal } = require('./commands');
-const { makeAuthorizer } = require('./auth');
+const { makeAuthorizer, isValidIdList } = require('./auth');
+const { loginWithRetry } = require('./login');
 const { MODALS } = require('./ui');
 
 const dir = path.resolve(__dirname, '..');
@@ -26,6 +27,14 @@ function main() {
   const env = loadEnv();
   const token = env.DISCORD_BOT_TOKEN || '';
   const auth = makeAuthorizer(env);
+
+  if (token && auth.configured
+      && (!isValidIdList(env.DISCORD_ALLOWED_USER_IDS) || !isValidIdList(env.DISCORD_ALLOWED_CHANNEL_IDS))) {
+    console.log('登録されたIDの形式が正しくありません。許可ユーザーID・チャンネルIDは、ユーザー名ではなく17〜20桁の数字です。');
+    console.log('Discordの設定で「開発者モード」を有効にし、自分のアイコンを右クリック（スマホは長押し）→「ユーザーIDをコピー」、');
+    console.log('命令用チャンネルを右クリック→「チャンネルIDをコピー」して、./register-token.sh で登録し直してください。');
+    process.exit(1);
+  }
 
   if (!token || !auth.configured) {
     console.log('Discord Botは未登録です。トークンをチャットに貼らず、Linux PCで次を実行してください:');
@@ -174,9 +183,12 @@ function main() {
     }
   });
 
-  client.login(token).catch((e) => {
-    console.error('Discord login failed:', String(e.message || e));
-    process.exit(1);
+  console.log('Discordへ接続中…');
+  loginWithRetry(() => client.login(token), { log: (m) => console.log(m) }).then((r) => {
+    if (!r.ok) {
+      console.error(r.message);
+      process.exit(1);
+    }
   });
 }
 

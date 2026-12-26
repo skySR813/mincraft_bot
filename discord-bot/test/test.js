@@ -6,7 +6,8 @@ const os = require('os');
 const path = require('path');
 
 const { parseCommand, createHandler } = require('../src/commands');
-const { makeAuthorizer } = require('../src/auth');
+const { makeAuthorizer, isValidIdList } = require('../src/auth');
+const { classifyLoginError, loginWithRetry } = require('../src/login');
 const { scanChunk } = require('../src/scan');
 const { drawMap } = require('../src/map');
 const { parseProcesses, createBotCtl } = require('../src/botctl');
@@ -271,4 +272,34 @@ test('botctl stop: quit then confirm exit', async () => {
   });
   const r = await ctl.stopBot();
   assert.equal(r.state, 'stopped');
+});
+
+
+test('id list validation: snowflake numbers only', () => {
+  assert.equal(isValidIdList('123456789012345678'), true);
+  assert.equal(isValidIdList('123456789012345678,234567890123456789'), true);
+  assert.equal(isValidIdList('Sky #3427'), false);
+  assert.equal(isValidIdList('12345'), false);
+  assert.equal(isValidIdList(''), false);
+});
+
+test('login retry: network timeout retries, intents does not', async () => {
+  let calls = 0;
+  const ok = await loginWithRetry(async () => {
+    calls++;
+    if (calls < 3) throw new Error('Connect Timeout Error (attempted address: discord.com:443, timeout: 10000ms)');
+  }, { sleep: async () => {} });
+  assert.equal(ok.ok, true);
+  assert.equal(calls, 3);
+
+  let calls2 = 0;
+  const ng = await loginWithRetry(async () => {
+    calls2++;
+    throw new Error('Used disallowed intents');
+  }, { sleep: async () => {} });
+  assert.equal(ng.ok, false);
+  assert.equal(ng.kind, 'intents');
+  assert.equal(calls2, 1);
+  assert.match(ng.message, /MESSAGE CONTENT INTENT/);
+  assert.equal(classifyLoginError(new Error('Connect Timeout Error')), 'network');
 });

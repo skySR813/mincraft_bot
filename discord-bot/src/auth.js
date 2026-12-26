@@ -21,4 +21,11 @@ function makeAuthorizer(env) {
   };
 }
 
-module.exports = { parseIdSet, makeAuthorizer };
+// Discord snowflake IDs are 17-20 digit numbers. A username like
+// "Name #1234" registered by mistake never matches, so reject it.
+function isValidIdList(value) {
+  const parts = String(value || '').split(',').map((x) => x.trim()).filter(Boolean);
+  return parts.length > 0 && parts.every((p) => /^[0-9]{17,20}$/.test(p));
+}
+
+module.exports = { parseIdSet, makeAuthorizer, isValidIdList };
