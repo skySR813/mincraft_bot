@@ -34,8 +34,8 @@ echo "Discord Botトークンを貼り付けてEnter（入力は表示されま�
 read -r -s TOKEN
 echo
 if [ -z "$TOKEN" ]; then echo "トークンが空です。中止しました。"; exit 1; fi
-USER_IDS="$(read_id_list "許可する自分のDiscordユーザーID（17〜20桁の数字）:")"
-CHANNEL_IDS="$(read_id_list "命令を受け付けるチャンネルID（17〜20桁の数字、カンマ区切りで複数可）:")"
+USER_IDS="$(read_id_list "操作を許可するDiscordユーザーID（自分＋リア友、17〜20桁の数字、カンマ区切りで複数可）:")"
+CHANNEL_IDS="$(read_id_list "命令を受け付けるチャンネルID（テスト用＋友達サーバーの命令用、17〜20桁の数字、カンマ区切りで複数可）:")"
 {
   printf 'DISCORD_BOT_TOKEN=%s\n' "$TOKEN"
   printf 'DISCORD_ALLOWED_USER_IDS=%s\n' "$USER_IDS"

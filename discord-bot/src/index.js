@@ -97,13 +97,13 @@ function main() {
     return fn(onProgress);
   }
 
-  client.once('ready', () => console.log('discord bridge ready as', client.user.tag));
+  client.once('ready', () => console.log('discord bridge ready as', client.user.tag, `(${client.guilds.cache.size} servers)`));
 
   client.on('messageCreate', async (msg) => {
     if (msg.author.bot) return;
     if (!/^!mc(\s|$)/i.test(msg.content)) return;
     if (!auth.isAllowed(msg.author.id, msg.channelId)) {
-      audit({ user: msg.author.id, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'denied' });
+      audit({ user: msg.author.id, userName: msg.author.username, guild: msg.guildId, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'denied' });
       return; // silently ignore unauthorized users/channels
     }
     if (rateLimited(msg.author.id)) {
@@ -118,10 +118,10 @@ function main() {
           userId: msg.author.id, channelId: msg.channelId, onProgress,
         }),
       );
-      audit({ user: msg.author.id, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'ok' });
+      audit({ user: msg.author.id, userName: msg.author.username, guild: msg.guildId, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'ok' });
       if (sent) await sent.edit(toPayload(reply)).catch(() => {});
     } catch (e) {
-      audit({ user: msg.author.id, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'error', error: String(e.message || e) });
+      audit({ user: msg.author.id, userName: msg.author.username, guild: msg.guildId, channel: msg.channelId, command: msg.content.slice(0, 200), result: 'error', error: String(e.message || e) });
       if (sent) await sent.edit('実行できませんでした: ' + String(e.message || e).slice(0, 300)).catch(() => {});
     }
   });
@@ -131,7 +131,7 @@ function main() {
     const channelId = interaction.channelId;
     const label = interaction.customId || interaction.type;
     if (!auth.isAllowed(userId, channelId)) {
-      audit({ user: userId, channel: channelId, command: `interaction:${label}`, result: 'denied' });
+      audit({ user: userId, userName: interaction.user.username, guild: interaction.guildId, channel: channelId, command: `interaction:${label}`, result: 'denied' });
       if (interaction.isRepliable()) {
         await interaction.reply({ content: 'このBotを操作する権限がありません。', ephemeral: true }).catch(() => {});
       }
@@ -151,7 +151,7 @@ function main() {
         if (f.placeholder) input.setPlaceholder(f.placeholder);
         modal.addComponents(new ActionRowBuilder().addComponents(input));
       }
-      audit({ user: userId, channel: channelId, command: `interaction:${label}`, result: 'modal-open' });
+      audit({ user: userId, userName: interaction.user.username, guild: interaction.guildId, channel: channelId, command: `interaction:${label}`, result: 'modal-open' });
       await interaction.showModal(modal).catch(() => {});
       return;
     }
@@ -175,10 +175,10 @@ function main() {
           return handleInteraction(interaction.customId, interaction.values, ctx);
         },
       );
-      audit({ user: userId, channel: channelId, command: `interaction:${label}`, result: 'ok' });
+      audit({ user: userId, userName: interaction.user.username, guild: interaction.guildId, channel: channelId, command: `interaction:${label}`, result: 'ok' });
       await interaction.editReply(toPayload(reply) || { content: '完了しました。' }).catch(() => {});
     } catch (e) {
-      audit({ user: userId, channel: channelId, command: `interaction:${label}`, result: 'error', error: String(e.message || e) });
+      audit({ user: userId, userName: interaction.user.username, guild: interaction.guildId, channel: channelId, command: `interaction:${label}`, result: 'error', error: String(e.message || e) });
       await interaction.editReply('実行できませんでした: ' + String(e.message || e).slice(0, 300)).catch(() => {});
     }
   });

@@ -7,6 +7,7 @@ const path = require('path');
 
 const { parseCommand, createHandler } = require('../src/commands');
 const { makeAuthorizer, isValidIdList } = require('../src/auth');
+const { buildInviteUrl, isValidClientId, INVITE_PERMISSIONS } = require('../src/invite');
 const { classifyLoginError, loginWithRetry } = require('../src/login');
 const { scanChunk } = require('../src/scan');
 const { drawMap } = require('../src/map');
@@ -302,4 +303,44 @@ test('login retry: network timeout retries, intents does not', async () => {
   assert.equal(calls2, 1);
   assert.match(ng.message, /MESSAGE CONTENT INTENT/);
   assert.equal(classifyLoginError(new Error('Connect Timeout Error')), 'network');
+});
+
+
+test('auth: multiple users and channels (multi-server)', () => {
+  const u1 = '111111111111111111';
+  const u2 = '222222222222222222'; // friend
+  const c1 = '333333333333333333'; // test server channel
+  const c2 = '444444444444444444'; // friend server channel
+  const auth = makeAuthorizer({
+    DISCORD_ALLOWED_USER_IDS: `${u1}, ${u2}`,
+    DISCORD_ALLOWED_CHANNEL_IDS: `${c1},${c2}`,
+  });
+  assert.equal(auth.isAllowed(u1, c1), true);
+  assert.equal(auth.isAllowed(u2, c2), true);
+  assert.equal(auth.isAllowed(u2, c1), true);
+  assert.equal(auth.isAllowed('555555555555555555', c2), false); // stranger
+  assert.equal(auth.isAllowed(u2, '666666666666666666'), false); // other channel
+  assert.equal(auth.allowedUsers.size, 2);
+  assert.equal(auth.allowedChannels.size, 2);
+  // single-ID registration (backward compatible)
+  const single = makeAuthorizer({
+    DISCORD_ALLOWED_USER_IDS: u1,
+    DISCORD_ALLOWED_CHANNEL_IDS: c1,
+  });
+  assert.equal(single.isAllowed(u1, c1), true);
+  assert.equal(single.isAllowed(u2, c1), false);
+});
+
+test('invite URL: minimum permissions, bot scope, client id validation', () => {
+  assert.equal(INVITE_PERMISSIONS, 68608); // ViewChannel+SendMessages+ReadMessageHistory
+  const url = buildInviteUrl('123456789012345678');
+  const u = new URL(url);
+  assert.equal(u.origin + u.pathname, 'https://discord.com/oauth2/authorize');
+  assert.equal(u.searchParams.get('client_id'), '123456789012345678');
+  assert.equal(u.searchParams.get('permissions'), '68608');
+  assert.equal(u.searchParams.get('scope'), 'bot');
+  assert.equal(isValidClientId('123456789012345678'), true);
+  assert.equal(isValidClientId('not-a-number'), false);
+  assert.throws(() => buildInviteUrl('Sky #3427'), /Client ID/);
+  assert.throws(() => buildInviteUrl(''), /Client ID/);
 });
