@@ -6,6 +6,7 @@ const { agentRequest } = require('./agent-client');
 const { createBotCtl } = require('./botctl');
 const { scanChunk, formatScan } = require('./scan');
 const { drawMap } = require('./map');
+const terrainApi = require('./terrain');
 const guard = require('./guard');
 const ui = require('./ui');
 const { knownChunk, STATUS_LABEL } = require('./chunks');
@@ -18,7 +19,7 @@ const HELP = [
   '`!mc stop` / 退出ボタン — サーバー退出＋プロセス停止確認',
   '`!mc restart` — 再起動',
   '`!mc status` — 状態確認',
-  '`!mc map` — チャンク地図＋選択メニュー（選んで「ここへ移動」「ここを掘る」）',
+  '`!mc map` — 地形・ブロックを反映したチャンク地図＋選択メニュー（選んで「ここへ移動」「ここを掘る」）',
   '`!mc goto x y z` — 座標へ移動',
   '`!mc dig cx cz` — チャンク走査→確認ボタンで掘削開始（16×16全幅）',
   '`!mc dig at x z` — 座標を含むチャンクを掘る',
@@ -119,6 +120,13 @@ function formatStatus(st, guardSt) {
   return lines.join('\n');
 }
 
+function formatJst(iso) {
+  if (!iso) return '時刻不明';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo', hour12: false }) + ' JST';
+}
+
 // Pending dig confirmations: id -> {cx,cz,scan,startTop,userId,expires}
 const pendingScans = new Map();
 let pendingSeq = 0;
@@ -129,6 +137,7 @@ function createHandler(deps = {}) {
   const scan = deps.scanChunk || scanChunk;
   const guardApi = deps.guard || guard;
   const draw = deps.drawMap || drawMap;
+  const terrain = deps.terrain || terrainApi;
   const museQueue = deps.museQueue || createMuseQueue();
 
   async function statusReply() {
@@ -181,12 +190,63 @@ function createHandler(deps = {}) {
     };
   }
 
-  async function mapReply(view, selected) {
+  async function mapReply(view, selected, progress = () => {}) {
     const st = await botctl.status();
     const botPos = st.spawned && st.observe ? st.observe.position : null;
-    const png = draw({ view: view || 'near', botPos, selected: selected || null });
+    // Terrain: sample the top block of each column in a 5x5-chunk area
+    // around the selected chunk / bot / anchor, merge into the persistent
+    // cache, and paint it under the digging-status frames.  When the bot
+    // is not in the world, fall back to the cache (with its fetch time) or
+    // to an explicit "no terrain data" map.
+    let terrainCells = null;
+    let terrainMeta = null;
+    let terrainNote = '';
+    const cache = terrain.loadTerrainCache();
+    if (botPos) {
+      const botCx = Math.floor(botPos.x / 16);
+      const botCz = Math.floor(botPos.z / 16);
+      const center = selected || { cx: botCx, cz: botCz };
+      progress('地形を取得しています（周辺5×5チャンクの最上位ブロック）…');
+      try {
+        const fresh = await terrain.fetchTerrain({
+          centerCx: center.cx, centerCz: center.cz, chunkRadius: 2,
+          timeoutMs: 45000,
+          onProgress: ({ rowsDone, rowsTotal }) => {
+            if (rowsDone % 16 === 0) progress(`地形取得中… ${Math.round(rowsDone / rowsTotal * 100)}%`);
+          },
+        });
+        const merged = terrain.mergeTerrainCache(fresh);
+        terrainCells = terrain.terrainIndex(merged.cells);
+        terrainMeta = { fetchedAt: fresh.fetchedAt, cached: false, partial: fresh.partial };
+        terrainNote = `地形: Bot周辺5×5チャンク（中心チャンク ${center.cx},${center.cz}）の最上位ブロックを色分けし、高さで陰影を付けています。`
+          + `取得 ${fresh.cells.length}/${fresh.totalColumns}列`
+          + (fresh.unknown ? `、未読み込み等 ${fresh.unknown}列は斜線（未取得）` : '')
+          + (fresh.partial ? '。時間切れのため部分取得です（残りは斜線）' : '')
+          + '。斜線範囲は地形未取得です。';
+      } catch (e) {
+        if (cache && cache.cells.length) {
+          terrainCells = terrain.terrainIndex(cache.cells);
+          terrainMeta = { fetchedAt: cache.fetchedAt, cached: true, partial: false };
+          terrainNote = `地形取得に失敗したため、最終取得（${formatJst(cache.fetchedAt)}）のキャッシュ地形を表示しています。斜線範囲は未取得です。`;
+        } else {
+          terrainNote = `地形取得に失敗しました（${String(e.message || e).slice(0, 80)}）。地形未取得のため斜線表示です。`;
+        }
+      }
+    } else if (cache && cache.cells.length) {
+      terrainCells = terrain.terrainIndex(cache.cells);
+      terrainMeta = { fetchedAt: cache.fetchedAt, cached: true, partial: false };
+      terrainNote = `Bot未入場のため、最終取得（${formatJst(cache.fetchedAt)}）のキャッシュ地形を表示しています。斜線範囲は未取得です。`;
+    } else {
+      terrainNote = '地形未取得（Bot未入場でキャッシュもありません）。斜線は未取得範囲で、枠の色が掘削ステータスです。Botを起動して近くで地図を開くと地形が記録されます。';
+    }
+    const png = draw({
+      view: view || 'near', botPos, selected: selected || null,
+      terrain: terrainCells, terrainMeta,
+    });
     const lines = [
-      view === 'wide' ? 'チャンク地図（全体）' : 'チャンク地図（前回位置の周辺）',
+      view === 'wide' ? '地形チャンク地図（全体）' : '地形チャンク地図（前回位置の周辺）',
+      terrainNote,
+      '枠の色が掘削ステータス（緑=完了、赤=停止中、黄=後回し、紫=避ける、青=次候補）、オレンジ枠が前回位置、黄色がBotです。',
       'Discordの画像はクリック位置を取得できないため、下のメニューでチャンクを選んでください。選ぶと「ここへ移動」「ここを掘る」ボタンが出ます。',
     ];
     if (botPos) lines.push(`Bot現在位置: (${Number(botPos.x).toFixed(1)}, ${Number(botPos.y).toFixed(1)}, ${Number(botPos.z).toFixed(1)})`);
@@ -377,7 +437,7 @@ function createHandler(deps = {}) {
           components: ui.mainComponents(),
         };
       }
-      case 'map': return mapReply(cmd.view);
+      case 'map': return mapReply(cmd.view, null, progress);
       case 'goto': return gotoReply(cmd.x, cmd.y, cmd.z, progress);
       case 'digscan': return digScanReply(cmd.cx, cmd.cz, ctx, progress);
       case 'digresume': {
@@ -404,14 +464,14 @@ function createHandler(deps = {}) {
       case 'restart': return handleCommand('!mc restart', ctx);
       case 'status': return statusReply();
       case 'help': return { content: HELP, components: ui.mainComponents() };
-      case 'map': return mapReply('near');
-      case 'mapwide': return mapReply('wide');
+      case 'map': return mapReply('near', null, progress);
+      case 'mapwide': return mapReply('wide', null, progress);
       case 'digstop': return digStopReply();
       case 'cancel': return { content: 'やめました。', components: ui.mainComponents() };
       case 'selchunk': {
         const [cx, cz] = String((values || [])[0] || '').split(',').map(Number);
         if (![cx, cz].every(Number.isFinite)) return { content: 'チャンクを選んでください。', components: ui.mapComponents('near') };
-        return mapReply('near', { cx, cz });
+        return mapReply('near', { cx, cz }, progress);
       }
       case 'move': {
         const [cx, cz] = String(arg || '').split(',').map(Number);

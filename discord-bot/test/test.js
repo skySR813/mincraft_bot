@@ -10,7 +10,8 @@ const { makeAuthorizer, isValidIdList } = require('../src/auth');
 const { buildInviteUrl, isValidClientId, INVITE_PERMISSIONS } = require('../src/invite');
 const { classifyLoginError, loginWithRetry } = require('../src/login');
 const { scanChunk } = require('../src/scan');
-const { drawMap } = require('../src/map');
+const { drawMap, drawMapCanvas, blockCategory, blockColor, shadeColor, BLOCK_COLORS } = require('../src/map');
+const { fetchTerrain, loadTerrainCache, mergeTerrainCache, terrainIndex } = require('../src/terrain');
 const { parseProcesses, createBotCtl } = require('../src/botctl');
 const { agentBatch, agentRequest } = require('../src/agent-client');
 const { startMockAgent } = require('./mock-agent');
@@ -127,6 +128,20 @@ function mockDeps(mock, overrides = {}) {
       batch: (reqs) => agentBatch(reqs, { port: mock.port, token: 'test', timeoutMs: 60000 }),
     }),
     guard: guardApi,
+    terrain: {
+      loadTerrainCache: () => null,
+      fetchTerrain: async () => ({
+        centerCx: -14, centerCz: 17, cells: [
+          { x: -216, y: 45, z: 280, name: 'grass_block' },
+          { x: -215, y: 44, z: 280, name: 'water' },
+          { x: -214, y: 46, z: 280, name: 'oak_leaves' },
+        ],
+        unknown: 0, partial: false, totalColumns: 6400,
+        fetchedAt: '2026-12-30T14:40:00.000Z',
+      }),
+      mergeTerrainCache: (fresh) => fresh,
+      terrainIndex,
+    },
     ...overrides,
   });
   return { handler, guardCalls, request };
@@ -433,4 +448,156 @@ test('muse outbox: reply posted once to original channel, dedup, allowlist', asy
   q.appendReply({ id: req2.id, status: 'done', text: 'done' });
   assert.equal(await q.postPendingReplies(send, allowed), 0);
   assert.equal(sent.length, 2);
+});
+
+
+test('terrain fetch: top block per column, unloaded columns unknown', async () => {
+  // Fake world: grass plain y=45, a pit column down to stone y=20,
+  // a house roof (oak_planks y=50) over air, water pond, unloaded strip.
+  const world = (x, y, z) => {
+    if (x >= -212) return null; // unloaded chunk strip
+    if (x === -220 && z === 280) return y === 20 ? 'stone' : (y < 20 ? 'stone' : 'air');
+    if (x === -219 && z === 280) return y === 50 ? 'oak_planks' : (y === 45 ? 'grass_block' : (y < 45 ? 'dirt' : 'air'));
+    if (x === -218 && z === 280) return y === 44 ? 'water' : (y < 44 ? 'sand' : 'air');
+    if (x === -217 && z === 280) return y === 48 ? 'oak_leaves' : (y === 45 ? 'grass_block' : (y < 45 ? 'dirt' : 'air'));
+    return y === 45 ? 'grass_block' : (y < 45 ? 'dirt' : 'air');
+  };
+  const batch = async (reqs) => reqs.map((r) => ({
+    ok: true, result: { x: r.x, y: r.y, z: r.z, name: world(r.x, r.y, r.z) },
+  }));
+  const t = await fetchTerrain(
+    { centerCx: -14, centerCz: 17, chunkRadius: 0, timeoutMs: 30000 },
+    { batch },
+  );
+  const byKey = terrainIndex(t.cells);
+  assert.equal(byKey.get('-220,280').name, 'stone');
+  assert.equal(byKey.get('-220,280').y, 20); // pit floor found
+  assert.equal(byKey.get('-219,280').name, 'oak_planks'); // roof top, walked up
+  assert.equal(byKey.get('-219,280').y, 50);
+  assert.equal(byKey.get('-218,280').name, 'water');
+  assert.equal(byKey.get('-217,280').name, 'oak_leaves');
+  assert.equal(byKey.get('-216,280').name, 'grass_block');
+  assert.ok(t.unknown > 0); // unloaded strip counted, not painted as terrain
+  assert.ok(t.queries < t.totalColumns * 40, `too many queries: ${t.queries}`);
+});
+
+test('terrain cache: merge accumulates and persists', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-terrain-'));
+  const file = path.join(tmp, 'terrain-cache.json');
+  mergeTerrainCache({
+    centerCx: -14, centerCz: 17, fetchedAt: '2026-12-30T00:00:00.000Z',
+    cells: [{ x: -216, y: 45, z: 280, name: 'grass_block' }],
+  }, file);
+  const merged = mergeTerrainCache({
+    centerCx: -13, centerCz: 17, fetchedAt: '2026-12-30T01:00:00.000Z',
+    cells: [
+      { x: -216, y: 44, z: 280, name: 'dirt' }, // updated
+      { x: -200, y: 45, z: 280, name: 'sand' }, // new area accumulates
+    ],
+  }, file);
+  assert.equal(merged.cells.length, 2);
+  const loaded = loadTerrainCache(file);
+  assert.equal(loaded.fetchedAt, '2026-12-30T01:00:00.000Z');
+  assert.equal(terrainIndex(loaded.cells).get('-216,280').name, 'dirt');
+  assert.equal(loadTerrainCache(path.join(tmp, 'missing.json')), null);
+});
+
+test('map terrain colours, shading, unknown hatch, legend', () => {
+  assert.equal(blockCategory('grass_block'), 'grass');
+  assert.equal(blockCategory('water'), 'water');
+  assert.equal(blockCategory('lava'), 'lava');
+  assert.equal(blockCategory('oak_leaves'), 'leaves');
+  assert.equal(blockCategory('oak_log'), 'log');
+  assert.equal(blockCategory('oak_planks'), 'building');
+  assert.equal(blockCategory('chest'), 'protected');
+  assert.equal(blockCategory('trial_spawner'), 'protected');
+  assert.equal(blockCategory('bedrock'), 'bedrock');
+  assert.equal(blockCategory('deepslate'), 'deepslate');
+  // slope shading: higher than neighbours is brighter, lower is darker
+  const base = blockColor('grass_block');
+  assert.ok(shadeColor(base, 50, 45, 45)[1] > base[1]);
+  assert.ok(shadeColor(base, 40, 45, 45)[1] < base[1]);
+
+  const cells = [];
+  for (let z = 272; z < 288; z++) {
+    for (let x = -224; x < -208; x++) {
+      cells.push({ x, y: 45, z, name: x < -216 ? 'grass_block' : 'water' });
+    }
+  }
+  cells.push({ x: -220, y: 46, z: 280, name: 'chest' });
+  const canvas = drawMapCanvas({
+    view: 'near', botPos: { x: -216.5, y: 46, z: 280.5 },
+    selected: { cx: -14, cz: 17 },
+    terrain: terrainIndex(cells),
+    terrainMeta: { fetchedAt: '2026-12-30T14:40:00.000Z', cached: false, partial: false },
+  });
+  const png = canvas.toPNG();
+  assert.equal(png[0], 0x89);
+  assert.ok(canvas.terrainCoverage > 0 && canvas.terrainCoverage < 0.2);
+  // sample pixels: grass area vs water area must differ and match palette
+  const px = (x, y) => {
+    const i = (y * canvas.width + x) * 4;
+    return [canvas.px[i], canvas.px[i + 1], canvas.px[i + 2]];
+  };
+  // near view: marginL=44, marginT=56, cell=72; chunk(-14,17) at col5,row3
+  const chunkX = 44 + 5 * 72;
+  const chunkY = 56 + 3 * 72;
+  const grassPx = px(chunkX + 10, chunkY + 50);
+  const waterPx = px(chunkX + 66, chunkY + 50);
+  assert.deepEqual(grassPx, BLOCK_COLORS.grass);
+  assert.deepEqual(waterPx, BLOCK_COLORS.water);
+  // no-terrain fallback still renders and reports zero coverage
+  const empty = drawMapCanvas({ view: 'near', botPos: null, terrain: null });
+  assert.equal(empty.terrainCoverage, 0);
+  assert.ok(empty.toPNG().length > 3000);
+});
+
+test('map reply: terrain note, cache fallback when bot offline', async () => {
+  const mock = await startMockAgent();
+  try {
+    const { handler } = mockDeps(mock);
+    const r = await handler.handleCommand('!mc map', { userId: '111' });
+    assert.match(r.content, /地形チャンク地図/);
+    assert.match(r.content, /最上位ブロックを色分け/);
+    assert.match(r.content, /枠の色が掘削ステータス/);
+    assert.equal(r.files[0].buffer[0], 0x89);
+  } finally {
+    mock.server.close();
+  }
+  // offline + cache
+  const mock2 = await startMockAgent({ spawned: false });
+  try {
+    const cacheCells = [{ x: -216, y: 45, z: 280, name: 'grass_block' }];
+    const { handler } = mockDeps(mock2, {
+      terrain: {
+        loadTerrainCache: () => ({
+          fetchedAt: '2026-12-30T14:40:00.000Z', centerCx: -14, centerCz: 17, cells: cacheCells,
+        }),
+        fetchTerrain: async () => { throw new Error('must not fetch while offline'); },
+        mergeTerrainCache: (f) => f,
+        terrainIndex,
+      },
+    });
+    const r = await handler.handleCommand('!mc map', { userId: '111' });
+    assert.match(r.content, /キャッシュ地形/);
+    assert.match(r.content, /最終取得/);
+  } finally {
+    mock2.server.close();
+  }
+  // offline + no cache: explicit no-data note
+  const mock3 = await startMockAgent({ spawned: false });
+  try {
+    const { handler } = mockDeps(mock3, {
+      terrain: {
+        loadTerrainCache: () => null,
+        fetchTerrain: async () => { throw new Error('must not fetch while offline'); },
+        mergeTerrainCache: (f) => f,
+        terrainIndex,
+      },
+    });
+    const r = await handler.handleCommand('!mc map', { userId: '111' });
+    assert.match(r.content, /地形未取得（Bot未入場/);
+  } finally {
+    mock3.server.close();
+  }
 });

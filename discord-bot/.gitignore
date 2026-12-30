@@ -9,3 +9,4 @@ __pycache__/
 muse_queue.jsonl
 muse_outbox.jsonl
 muse_sent.jsonl
+terrain-cache.json
