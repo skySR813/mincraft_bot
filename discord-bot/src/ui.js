@@ -26,6 +26,10 @@ function mainComponents() {
       button('mc:digstop', '掘削停止', 4),
       button('mc:help', '使い方', 2),
     ),
+    row(
+      button('mc:view', '👁 視点共有（ボイス参加）', 1),
+      button('mc:viewstop', '視点共有終了', 2),
+    ),
   ];
 }
 

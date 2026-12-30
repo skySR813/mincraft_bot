@@ -11,6 +11,7 @@ const guard = require('./guard');
 const ui = require('./ui');
 const { knownChunk, STATUS_LABEL } = require('./chunks');
 const { createMuseQueue, validateRequestText } = require('./muse-queue');
+const { createViewManager } = require('./view');
 
 const GOTO_BOUNDS = { xMin: -4000, xMax: 4000, yMin: -64, yMax: 320, zMin: -4000, zMax: 4000 };
 const HELP = [
@@ -28,12 +29,15 @@ const HELP = [
   '`!mc chat <文章>` — ゲーム内チャット送信',
   '`!mc ask <要求文>` — 定型コマンドでできない特殊な要求をMuseへ送る（状況を見て判断・操作し、結果をここへ返します）',
   '`!mc ask status` — Museへの要求の処理状況',
+  '`!mc view`（`!mc stream`）— 入っているボイスチャンネルへBot参加＋視点ビューアー案内＋状態・地図の定期更新（公式Botは映像配信不可のため代替）',
+  '`!mc view stop` — 視点共有終了（ボイス退出）',
   '掘削条件: 岩盤下限より深く掘らない／スポナー等はそのセルだけ残す／足場は置かない（脱出時数個のみ）／家・建築物は避ける／前回位置の周辺限定',
 ].join('\n');
 
 const ALIASES = {
   '起動': 'start', '退出': 'stop', '状態': 'status', '地図': 'map',
   '使い方': 'help', 'ヘルプ': 'help', '再起動': 'restart', '相談': 'ask', '特殊': 'ask',
+  '視点': 'view', '配信': 'view',
 };
 
 // Pure parser (unit-tested). Returns {action, ...} or {action:'unknown'}.
@@ -51,6 +55,11 @@ function parseCommand(text) {
   if (sub === 'stop' || sub === 'quit' || sub === 'exit') return { action: 'stop' };
   if (sub === 'restart') return { action: 'restart' };
   if (sub === 'map') return { action: 'map', view: parts[1] === 'wide' || parts[1] === '全体' ? 'wide' : 'near' };
+  if (sub === 'view' || sub === 'stream') {
+    const a = (parts[1] || '').toLowerCase();
+    if (a === 'stop' || a === '終了' || a === '停止') return { action: 'viewstop' };
+    return { action: 'view' };
+  }
   if (sub === 'goto') {
     const [x, y, z] = parts.slice(1, 4).map(Number);
     if (![x, y, z].every(Number.isFinite)) return { action: 'error', message: '使い方: !mc goto x y z' };
@@ -139,6 +148,7 @@ function createHandler(deps = {}) {
   const draw = deps.drawMap || drawMap;
   const terrain = deps.terrain || terrainApi;
   const museQueue = deps.museQueue || createMuseQueue();
+  const viewManager = deps.viewManager || createViewManager(deps.viewDeps);
 
   async function statusReply() {
     const st = await botctl.status();
@@ -417,7 +427,48 @@ function createHandler(deps = {}) {
     return { content: museQueue.summary(), components: ui.mainComponents() };
   }
 
-  // ctx: {userId, userName, guildId, channelId, onProgress(text)}
+
+  // Periodic view update: status text + cached-terrain map image.
+  // (No fresh terrain fetch here; that is `!mc map`'s job, up to 45s.)
+  async function viewUpdateReply() {
+    const st = await botctl.status();
+    const botPos = st.spawned && st.observe ? st.observe.position : null;
+    const cache = terrain.loadTerrainCache();
+    const png = draw({
+      view: 'near', botPos, selected: null,
+      terrain: cache && cache.cells.length ? terrain.terrainIndex(cache.cells) : null,
+      terrainMeta: cache && cache.cells.length
+        ? { fetchedAt: cache.fetchedAt, cached: true, partial: false } : null,
+    });
+    return {
+      content: '視点共有の定期更新\n' + formatStatus(st, guardApi.guardStatus()),
+      files: [{ name: 'chunk-map.png', buffer: png }],
+    };
+  }
+
+  async function viewReply(ctx) {
+    const r = await viewManager.start({
+      guildId: ctx.guildId,
+      voiceChannel: ctx.voiceChannel || null,
+      adapterCreator: ctx.voiceAdapterCreator,
+      botPermissions: ctx.botVoicePermissions || null,
+      postUpdate: ctx.postUpdate || null,
+      makeUpdate: viewUpdateReply,
+    });
+    return { content: r.message, components: ui.mainComponents(), viewOk: r.ok };
+  }
+
+  function viewStopReply(ctx) {
+    const r = viewManager.stop(ctx.guildId, 'manual');
+    return {
+      content: r.stopped
+        ? `視点共有を終了し、ボイスチャンネル「${r.channelName || ''}」から退出しました。`
+        : '視点共有は実行中ではありません。',
+      components: ui.mainComponents(),
+    };
+  }
+
+  // ctx: {userId, userName, guildId, channelId, onProgress(text), voiceChannel, voiceAdapterCreator, botVoicePermissions, postUpdate}
   async function handleCommand(text, ctx = {}) {
     const progress = ctx.onProgress || (() => {});
     const cmd = parseCommand(text);
@@ -449,6 +500,8 @@ function createHandler(deps = {}) {
       case 'chat': return chatReply(cmd.text);
       case 'ask': return askReply(cmd.text, ctx);
       case 'askstatus': return askStatusReply();
+      case 'view': return viewReply(ctx);
+      case 'viewstop': return viewStopReply(ctx);
       default: return { content: '不明な命令です。\n' + HELP, components: ui.mainComponents() };
     }
   }
@@ -482,6 +535,8 @@ function createHandler(deps = {}) {
         return digScanReply(cx, cz, ctx, progress);
       }
       case 'diggo': return digGoReply(arg, ctx);
+      case 'view': return viewReply(ctx);
+      case 'viewstop': return viewStopReply(ctx);
       default: return null;
     }
   }
@@ -506,7 +561,7 @@ function createHandler(deps = {}) {
     return null;
   }
 
-  return { handleCommand, handleInteraction, handleModal, statusReply };
+  return { handleCommand, handleInteraction, handleModal, statusReply, viewManager };
 }
 
 const defaultHandler = createHandler();

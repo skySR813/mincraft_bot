@@ -70,7 +70,7 @@ function main() {
   }
 
   const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildVoiceStates],
   });
 
   const lastByUser = new Map();
@@ -90,6 +90,34 @@ function main() {
       payload.files = reply.files.map((f) => new AttachmentBuilder(f.buffer, { name: f.name }));
     }
     return payload;
+  }
+
+
+  // Voice context for `!mc view`: the requester's current voice
+  // channel, the guild adapter, and the bot's permissions there.
+  function voiceCtx(guild, member, textChannel) {
+    const vc = member && member.voice ? member.voice.channel : null;
+    let botVoicePermissions = null;
+    if (vc && guild && guild.members && guild.members.me) {
+      try {
+        const perms = vc.permissionsFor(guild.members.me);
+        if (perms) {
+          botVoicePermissions = {
+            view: perms.has('ViewChannel'),
+            connect: perms.has('Connect'),
+            speak: perms.has('Speak'),
+          };
+        }
+      } catch (_) {}
+    }
+    return {
+      voiceChannel: vc ? { id: vc.id, name: vc.name } : null,
+      voiceAdapterCreator: guild ? guild.voiceAdapterCreator : undefined,
+      botVoicePermissions,
+      postUpdate: textChannel
+        ? async (payload) => { await textChannel.send(toPayload(payload)); }
+        : null,
+    };
   }
 
   // Run a handler with progress edits on an already-sent/deferred reply.
@@ -138,6 +166,7 @@ function main() {
         (onProgress) => handleCommand(msg.content, {
           userId: msg.author.id, userName: msg.author.username,
           guildId: msg.guildId, channelId: msg.channelId, onProgress,
+          ...voiceCtx(msg.guild, msg.member, msg.channel),
         }),
       );
       audit({ user: msg.author.id, userName: msg.author.username, guild: msg.guildId, channel: msg.channelId, command: auditCommand(msg.content), result: 'ok' });
@@ -188,7 +217,7 @@ function main() {
       const reply = await runWithProgress(
         (p) => interaction.editReply(p),
         (onProgress) => {
-          const ctx = { userId, userName: interaction.user.username, guildId: interaction.guildId, channelId, onProgress };
+          const ctx = { userId, userName: interaction.user.username, guildId: interaction.guildId, channelId, onProgress, ...voiceCtx(interaction.guild, interaction.member, interaction.channel) };
           if (interaction.isModalSubmit()) {
             const fields = {};
             for (const [k, v] of interaction.fields.fields) fields[k] = v.value;

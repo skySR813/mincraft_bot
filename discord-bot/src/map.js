@@ -127,9 +127,21 @@ const TERRAIN_LEGEND = [
 // opts: {view, botPos, selected, terrain: Map<"x,z",{x,y,z,name}>|null,
 //        terrainMeta:{fetchedAt,cached,partial,coverage}|null}
 function drawMapCanvas(opts = {}) {
-  const view = VIEWS[opts.view] || VIEWS.near;
-  const cols = view.cxMax - view.cxMin + 1;
-  const rows = view.czMax - view.czMin + 1;
+  const base = VIEWS[opts.view] || VIEWS.near;
+  const cols = base.cxMax - base.cxMin + 1;
+  const rows = base.czMax - base.czMin + 1;
+  // If the bot / selected chunk is outside the recorded work area
+  // (e.g. a local test world), re-centre the same-size view on it so
+  // the fetched terrain is actually visible instead of 0% coverage.
+  let view = base;
+  const focus = opts.selected
+    || (opts.botPos ? { cx: Math.floor(opts.botPos.x / 16), cz: Math.floor(opts.botPos.z / 16) } : null);
+  if (focus && (focus.cx < base.cxMin || focus.cx > base.cxMax
+      || focus.cz < base.czMin || focus.cz > base.czMax)) {
+    const cxMin = focus.cx - Math.floor(cols / 2);
+    const czMin = focus.cz - Math.floor(rows / 2);
+    view = { ...base, cxMin, cxMax: cxMin + cols - 1, czMin, czMax: czMin + rows - 1 };
+  }
   const cell = view.cell;
   const marginL = 44;
   const marginT = 56;

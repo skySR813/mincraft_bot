@@ -347,12 +347,12 @@ test('auth: multiple users and channels (multi-server)', () => {
 });
 
 test('invite URL: minimum permissions, bot scope, client id validation', () => {
-  assert.equal(INVITE_PERMISSIONS, 68608); // ViewChannel+SendMessages+ReadMessageHistory
+  assert.equal(INVITE_PERMISSIONS, 3214336); // View+Send+History+Connect+Speak (voice join for !mc view)
   const url = buildInviteUrl('123456789012345678');
   const u = new URL(url);
   assert.equal(u.origin + u.pathname, 'https://discord.com/oauth2/authorize');
   assert.equal(u.searchParams.get('client_id'), '123456789012345678');
-  assert.equal(u.searchParams.get('permissions'), '68608');
+  assert.equal(u.searchParams.get('permissions'), '3214336');
   assert.equal(u.searchParams.get('scope'), 'bot');
   assert.equal(isValidClientId('123456789012345678'), true);
   assert.equal(isValidClientId('not-a-number'), false);
@@ -600,4 +600,106 @@ test('map reply: terrain note, cache fallback when bot offline', async () => {
   } finally {
     mock3.server.close();
   }
+});
+
+
+const { createViewManager, viewerLinks } = require('../src/view');
+
+test('parser: view / stream / view stop', () => {
+  assert.deepEqual(parseCommand('!mc view'), { action: 'view' });
+  assert.deepEqual(parseCommand('!mc stream'), { action: 'view' });
+  assert.deepEqual(parseCommand('!mc 視点'), { action: 'view' });
+  assert.deepEqual(parseCommand('!mc view stop'), { action: 'viewstop' });
+  assert.match(viewerLinks('100.103.246.15'), /:3007/);
+  assert.match(viewerLinks('100.103.246.15'), /:3008/);
+});
+
+test('view manager: no voice channel, permission guide, join+stop, periodic update', async () => {
+  let joined = null;
+  let destroyed = 0;
+  const posts = [];
+  let intervalFn = null;
+  const vm = createViewManager({
+    joinVoice: async (opts) => { joined = opts; return { destroy: () => { destroyed++; } }; },
+    intervalMs: 60000,
+    setInterval: (fn) => { intervalFn = fn; return { unref() {} }; },
+    clearInterval: () => {},
+    setTimeout: () => ({ unref() {} }),
+    clearTimeout: () => {},
+  });
+  // not in a voice channel
+  let r = await vm.start({ guildId: 'g1', voiceChannel: null });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /ボイスチャンネルへ入ってから/);
+  assert.match(r.message, /映像配信（Go Live）ができない/);
+  // missing Connect permission
+  r = await vm.start({
+    guildId: 'g1', voiceChannel: { id: 'v1', name: 'vc' },
+    botPermissions: { view: true, connect: false, speak: false },
+  });
+  assert.equal(r.ok, false);
+  assert.match(r.message, /接続（Connect）/);
+  assert.equal(joined, null);
+  // successful join (muted alternative: viewer links + periodic updates)
+  r = await vm.start({
+    guildId: 'g1', voiceChannel: { id: 'v1', name: 'vc' },
+    adapterCreator: () => {},
+    botPermissions: { view: true, connect: true, speak: true },
+    postUpdate: async (payload) => { posts.push(payload); },
+    makeUpdate: async () => ({ content: 'update' }),
+  });
+  assert.equal(r.ok, true);
+  assert.equal(joined.channelId, 'v1');
+  assert.match(r.message, /参加しました/);
+  assert.match(r.message, /3007/);
+  assert.match(r.message, /view stop/);
+  await intervalFn();
+  assert.equal(posts.length, 1);
+  const stopped = vm.stop('g1');
+  assert.equal(stopped.stopped, true);
+  assert.equal(destroyed, 1);
+  assert.equal(vm.stop('g1').stopped, false);
+});
+
+test('view command via handler: join then stop', async () => {
+  const mock = await startMockAgent({ spawned: false });
+  try {
+    let destroyed = 0;
+    const { handler } = mockDeps(mock, {
+      viewDeps: {
+        joinVoice: async () => ({ destroy: () => { destroyed++; } }),
+        intervalMs: 0, maxMs: 0,
+      },
+    });
+    const ctx = {
+      userId: '111', guildId: 'g9',
+      voiceChannel: { id: 'v9', name: '配信部屋' },
+      voiceAdapterCreator: () => {},
+      botVoicePermissions: { view: true, connect: true, speak: true },
+      postUpdate: async () => {},
+    };
+    const r = await handler.handleCommand('!mc view', ctx);
+    assert.equal(r.viewOk, true);
+    assert.match(r.content, /配信部屋/);
+    const r2 = await handler.handleCommand('!mc view stop', ctx);
+    assert.match(r2.content, /退出しました/);
+    assert.equal(destroyed, 1);
+  } finally {
+    mock.server.close();
+  }
+});
+
+
+test('map recentres on bot outside recorded area (local test world)', () => {
+  const { drawMapCanvas } = require('../src/map');
+  const cells = [];
+  for (let x = 48; x < 64; x++) for (let z = 0; z < 16; z++) {
+    cells.push({ x, y: 0, z, name: 'grass_block' });
+  }
+  const c = drawMapCanvas({
+    view: 'near', botPos: { x: 55.5, y: 1, z: 7.5 }, selected: { cx: 3, cz: 0 },
+    terrain: terrainIndex(cells),
+    terrainMeta: { fetchedAt: '2026-12-30T14:54:00.000Z', cached: false, partial: false },
+  });
+  assert.ok(c.terrainCoverage > 0, `coverage ${c.terrainCoverage}`);
 });

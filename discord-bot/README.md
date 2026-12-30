@@ -20,6 +20,8 @@ Linux PC上で動かし、既存のBot制御チャンネル（127.0.0.1:3210）�
 | 掘削再開（保存済み） | 地図から選択 | `!mc dig resume` |
 | 掘削停止 | 掘削停止 | `!mc dig stop` |
 | ゲーム内チャット | — | `!mc chat <文章>` |
+| 視点共有（ボイス参加＋視点案内） | 👁 視点共有 | `!mc view` / `!mc stream` |
+| 視点共有終了 | 視点共有終了 | `!mc view stop` |
 | 使い方 | 使い方 | `!mc help` |
 
 ### 地図でチャンクを選ぶ
@@ -49,6 +51,21 @@ Discordの画像はクリックした位置を取得できないため、地図�
   下限・保護セル・停滞（脱出は数個ブロックのみ）・ツルハシなし停止を見守る
 - 足場は置かない（脱出時の数個のみ、脱出後は禁止に戻す）
 
+### 視点共有（!mc view）— 映像配信の代替
+
+公式のDiscord Botアカウントは、ボイスチャンネルで映像配信
+（Go Live／カメラ映像）ができません。映像配信ライブラリは
+ユーザーアカウント自動化（セルフボット）前提で、規約違反・BAN
+リスクがあるため使いません。
+
+代わりに `!mc view`（`!mc stream`）では、実行者が入っている
+ボイスチャンネルへBotがミュートで参加し、テキストチャンネルへ
+Bot視点ビューアー（一人称3007番／三人称3008番、Tailscale/LAN内
+のみ）の案内を出し、60秒ごとに状態と地形地図を更新投稿します
+（最大30分で自動終了）。`!mc view stop` でボイスから退出します。
+ボイス参加には **View Channel / Connect / Speak** 権限が必要です
+（Botは音声を出しません）。権限不足の場合は必要な権限を案内します。
+
 ### 起動時の注意
 
 - 既に起動・入場中なら二重起動しません
@@ -72,7 +89,8 @@ Discordの画像はクリックした位置を取得できないため、地図�
    （コピーしたトークンはチャットに貼らず、Linux PCの `register-token.sh` にだけ貼る）
 3. Botページで **Message Content Intent** を有効にする
 4. **OAuth2 → URL Generator** で scope `bot`、権限は
-   **View Channel / Send Messages / Read Message History** だけを選び、
+   **View Channel / Send Messages / Read Message History / Connect /
+   Speak**（後ろ2つは `!mc view` のボイス参加用）を選び、
    生成されたURLから自分のサーバーへ招待する
    （ボタン・メニュー・フォームは追加権限なしで動きます）
 5. Discordの設定 → 詳細設定 → **開発者モード**を有効にし、
@@ -129,8 +147,10 @@ Discord実接続（ボタン・メニュー・フォームの実表示）は、�
    # または ./invite-url.sh <Client ID>
    ```
 
-   権限は最小限（View Channel / Send Messages / Read Message History、
-   scope `bot`）に固定されています。Developer Portalの
+   権限は最小限（View Channel / Send Messages / Read Message History /
+   Connect / Speak、scope `bot`）に固定されています。Connect/Speakは
+   `!mc view` でボイスチャンネルへ参加するために必要です
+   （Botはミュート参加で音声は出しません。公式Botは映像配信不可）。Developer Portalの
    OAuth2 → URL Generator で同じ条件を選んで作っても構いません。
 
 2. **友達サーバーへ招待する**: 招待URLを、そのサーバーの
